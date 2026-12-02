@@ -213,7 +213,7 @@ def _limite_variant_flops(model: NativeLimiteForCausalLM, args: argparse.Namespa
             win = n if attn.is_global else int(attn.window_span)
             lin_total += 6 * proj_params
             attn_total += (12.0 * hq * d * causal_pairs(n, win)) / n
-        elif hasattr(attn, "qkv_proj"):
+        elif hasattr(attn, "qkv_proj") and not hasattr(attn, "native"):
             proj_params = attn.qkv_proj.weight.numel() + attn.o_proj.weight.numel()
             hq, d = int(attn.num_heads), int(attn.head_dim)
             win = n if attn.is_global else int(attn.window_span)
@@ -223,7 +223,7 @@ def _limite_variant_flops(model: NativeLimiteForCausalLM, args: argparse.Namespa
             nat = attn.native
             proj_params = nat.qkv_proj.weight.numel() + nat.o_proj.weight.numel()
             if var in ("gdn", "kda"):
-                lin_total += 6 * proj_params + 6 * w * (2 * int(nat.num_kv_heads) * int(nat.head_dim if var == "kda" else 1))
+                lin_total += 6 * proj_params
                 attn_total += attn.recurrent.useful_flops_per_token(int(nat.num_heads), backward=True)
             else:
                 hq, d = int(nat.num_heads), int(nat.head_dim)
@@ -326,7 +326,7 @@ def _build_model_and_meta(args: argparse.Namespace, device: torch.device, world:
         snap = args.model or args.init_from
         if snap and snap != LIMITE_SYNTHETIC_PATH:
             if args.variant in EXPANDED_VARIANTS or args.variant in COMPRESSED_VARIANTS:
-                from archlab.architectures.limite import load_model as load_native_limite
+                from archlab.architectures.limite import native_load_model as load_native_limite
 
                 model = load_native_limite(snap, device=device, verify_weights=False, config_overrides={"use_tilelang_fused_ops": True})
                 replace_expanded_limite_attention(

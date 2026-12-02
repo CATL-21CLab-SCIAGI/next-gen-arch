@@ -296,3 +296,38 @@ def test_glm5_gradient_checkpointing_cpu() -> None:
     out.loss.backward()
     grads = [p.grad for p in model.parameters() if p.grad is not None]
     assert len(grads) > 0 and all(torch.isfinite(g).all() for g in grads)
+
+
+def test_recurrent_gates_flops_backward_kwarg_and_compiled_delta_check() -> None:
+    from archlab.architectures.tilelang_delta import NativeRecurrentGates, compiled_triadic_gdn
+
+    gates = NativeRecurrentGates(width=128, kv_heads=2, head_dim=64, variant="gdn")
+    fwd_flops = gates.useful_flops_per_token(8)
+    bwd_flops = gates.useful_flops_per_token(8, backward=True)
+    assert bwd_flops == 3 * fwd_flops
+    if not torch.cuda.is_available():
+        return
+
+    dev = torch.device("cuda:0")
+    torch.manual_seed(11)
+    q = torch.nn.functional.normalize(torch.randn((1, 64, 4, 64), device=dev), dim=-1).to(torch.bfloat16).requires_grad_(True)
+    k = torch.nn.functional.normalize(torch.randn((1, 64, 2, 64), device=dev), dim=-1).to(torch.bfloat16).requires_grad_(True)
+    v = torch.randn((1, 64, 2, 64), device=dev, dtype=torch.bfloat16, requires_grad=True)
+    k2 = torch.nn.functional.normalize(torch.randn((1, 64, 2, 4), device=dev, dtype=torch.float32), dim=-1).requires_grad_(True)
+    q2 = torch.nn.functional.normalize(torch.randn((1, 64, 4, 4), device=dev, dtype=torch.float32), dim=-1).requires_grad_(True)
+    hidden = torch.randn((1, 64, 32), device=dev, dtype=torch.float32) * 0.1
+    decay_lin = torch.nn.Linear(32, 8, device=dev, dtype=torch.float32)
+    torch.nn.init.constant_(decay_lin.bias, -1.5)
+    beta = torch.full((1, 64, 2), 0.25, device=dev, dtype=torch.float32, requires_grad=True)
+
+    def _run_with_softplus_reshape(a, b, c, d, e, h_in, bt):
+        g_in = -torch.nn.functional.softplus(decay_lin(h_in).reshape(1, 64, 2, 4))
+        return compiled_triadic_gdn(a, b, c, d, e, g_in, bt, scale=1.0)
+
+    compiled_fn = torch.compile(_run_with_softplus_reshape, backend="aot_eager")
+    out = compiled_fn(q, k, v, k2, q2, hidden, beta)
+    out.float().pow(2).mean().backward()
+    assert all(
+        t.grad is not None and torch.isfinite(t.grad).all()
+        for t in (q, k, v, k2, q2, beta, decay_lin.weight, decay_lin.bias)
+    )

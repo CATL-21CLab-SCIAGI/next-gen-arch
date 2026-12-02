@@ -843,9 +843,9 @@ def _chunked_delta_backward_impl(
     _query_backward_kernel(batch, hq, hk, features, scale, D=dim)(
         q, k, do, u, cb, k2, q2, gc, states, dq, dcb, dq2, dk_qh, dk2_qh, dgc_qh
     )
-    dk = dk_qh.view(batch, tokens, hk, groups, dim).sum(dim=3)
-    dk2 = dk2_qh.view(batch, hk, groups, tokens, features).sum(dim=2)
-    dgc = dgc_qh.view(batch, hk, groups, tokens, features).sum(dim=2)
+    dk = dk_qh.reshape(batch, tokens, hk, groups, dim).sum(dim=3)
+    dk2 = dk2_qh.reshape(batch, hk, groups, tokens, features).sum(dim=2)
+    dgc = dgc_qh.reshape(batch, hk, groups, tokens, features).sum(dim=2)
     du_query = torch.empty(k.shape, device=q.device, dtype=torch.float32)
     ds_query = torch.empty(
         batch, tokens // CHUNK, hk, features * dim, dim, device=q.device, dtype=torch.bfloat16
@@ -971,17 +971,17 @@ def _delta_backward_op(
 @_delta_backward_op.register_fake
 def _delta_backward_fake(q, k, k2, q2, gc, beta, ca, cb, cc, decay, a, pm, states, w, u, do, scale):
     return (
-        torch.empty_like(q),
-        torch.empty_like(k),
-        torch.empty_like(k),
-        torch.empty_like(k2),
-        torch.empty_like(q2),
-        torch.empty_like(gc),
-        torch.empty_like(beta),
-        torch.empty_like(ca),
-        torch.empty_like(cb),
-        torch.empty_like(cc),
-        torch.empty_like(decay),
+        torch.empty_like(q, memory_format=torch.contiguous_format),
+        torch.empty_like(k, memory_format=torch.contiguous_format),
+        torch.empty_like(k, memory_format=torch.contiguous_format),
+        torch.empty_like(k2, memory_format=torch.contiguous_format),
+        torch.empty_like(q2, memory_format=torch.contiguous_format),
+        torch.empty_like(gc, memory_format=torch.contiguous_format),
+        torch.empty_like(beta, memory_format=torch.contiguous_format),
+        torch.empty_like(ca, memory_format=torch.contiguous_format),
+        torch.empty_like(cb, memory_format=torch.contiguous_format),
+        torch.empty_like(cc, memory_format=torch.contiguous_format),
+        torch.empty_like(decay, memory_format=torch.contiguous_format),
     )
 
 
@@ -1000,6 +1000,25 @@ def _delta_op_autograd(ctx, do, *_unused):
 
 
 _delta_op.register_autograd(_delta_op_autograd, setup_context=_delta_setup_context)
+
+
+@torch.library.custom_op("archlab::transpose12_contig", mutates_args=())
+def _transpose12_contig_op(x: torch.Tensor) -> torch.Tensor:
+    return x.transpose(1, 2).contiguous()
+
+
+@_transpose12_contig_op.register_fake
+def _transpose12_contig_fake(x: torch.Tensor) -> torch.Tensor:
+    return x.transpose(1, 2).contiguous()
+
+
+def _transpose12_contig_bwd(ctx, grad: torch.Tensor) -> torch.Tensor:
+    return _transpose12_contig_op(grad)
+
+
+_transpose12_contig_op.register_autograd(
+    _transpose12_contig_bwd, setup_context=lambda ctx, inputs, output: None
+)
 
 
 def _prepare_delta_inputs(q, k, v, k2, q2, g, beta, doc_id=None):
@@ -1025,12 +1044,12 @@ def _prepare_delta_inputs(q, k, v, k2, q2, g, beta, doc_id=None):
     pad = -length % CHUNK
     if pad:
         q, k, v = (F.pad(t, (0, 0, 0, 0, 0, pad)).contiguous() for t in (q, k, v))
-        k2, q2, g = (F.pad(t, (0, 0, 0, 0, 0, pad)).transpose(1, 2) for t in (k2, q2, g))
-        beta = F.pad(beta, (0, 0, 0, pad)).transpose(1, 2).contiguous()
+        k2, q2, g = (_transpose12_contig_op(F.pad(t, (0, 0, 0, 0, 0, pad))) for t in (k2, q2, g))
+        beta = _transpose12_contig_op(F.pad(beta, (0, 0, 0, pad)))
     else:
         q, k, v = (t.contiguous() for t in (q, k, v))
-        k2, q2, g = (t.transpose(1, 2) for t in (k2, q2, g))
-        beta = beta.transpose(1, 2).contiguous()
+        k2, q2, g = (_transpose12_contig_op(t) for t in (k2, q2, g))
+        beta = _transpose12_contig_op(beta)
     tokens = length + pad
     chunks = tokens // CHUNK
     gc_chunks = g.reshape(batch, hk, chunks, CHUNK, features).cumsum(3)
@@ -1038,13 +1057,13 @@ def _prepare_delta_inputs(q, k, v, k2, q2, g, beta, doc_id=None):
     decay = last[:, :, :, 0].exp().contiguous()
     hk_shape = (batch, hk, tokens, features)
     hq_shape = (batch, hq, tokens, features)
-    gc = gc_chunks.view(hk_shape).contiguous()
+    gc = gc_chunks.reshape(hk_shape).contiguous()
     exp_gc = gc.exp()
     ca = (k2 * exp_gc).contiguous()
-    exp_gc_hq = exp_gc.unsqueeze(2).expand(batch, hk, groups, tokens, features).reshape(hq_shape)
+    exp_gc_hq = exp_gc.unsqueeze(2).expand(batch, hk, groups, tokens, features).contiguous().reshape(hq_shape)
     cb = (q2 * exp_gc_hq).contiguous()
-    cc = (k2 * (last - gc_chunks).exp().view(hk_shape)).contiguous()
-    return length, q, k, v, k2.contiguous(), q2.contiguous(), gc, beta, ca, cb, cc, decay
+    cc = (k2 * (last - gc_chunks).exp().reshape(hk_shape)).contiguous()
+    return length, q, k, v, k2, q2, gc, beta, ca, cb, cc, decay
 
 
 def tilelang_triadic_gdn(q, k, v, k2, q2, g, beta, *, scale, doc_id=None):
@@ -1867,14 +1886,14 @@ def tilelang_kda_attention(
         q, k = query.contiguous(), key.contiguous()
     pad = -length % CHUNK
     q, k, v = (F.pad(x, (0, 0, 0, 0, 0, pad)).contiguous() for x in (q, k, value))
-    g = F.pad(g, (0, 0, 0, 0, 0, pad)).transpose(1, 2).contiguous()
-    beta = F.pad(beta, (0, 0, 0, pad)).transpose(1, 2).contiguous()
+    g = _transpose12_contig_op(F.pad(g, (0, 0, 0, 0, 0, pad)))
+    beta = _transpose12_contig_op(F.pad(beta, (0, 0, 0, pad)))
     n = length + pad
     gc = g.reshape(b, h, n // CHUNK, CHUNK, d).cumsum(3)
     last = gc[:, :, :, -1:]
     decay = last[:, :, :, 0].exp().contiguous()
-    expg = gc.exp().view(b, h, n, d).transpose(1, 2)
-    expwrite = (last - gc).exp().view(b, h, n, d).transpose(1, 2)
+    expg = _transpose12_contig_op(gc.exp().reshape(b, h, n, d))
+    expwrite = _transpose12_contig_op((last - gc).exp().reshape(b, h, n, d))
     ka = (k.float() * expg).to(k.dtype).contiguous()
     qa = (q.float() * expg).to(q.dtype).contiguous()
     kc = (k.float() * expwrite).to(k.dtype).contiguous()
@@ -1947,7 +1966,7 @@ class NativeRecurrentGates(nn.Module):
     def added_parameter_count(self) -> int:
         return sum(p.numel() for p in self.parameters())
 
-    def useful_flops_per_token(self, query_heads: int = 10) -> int:
+    def useful_flops_per_token(self, query_heads: int = 10, *, backward: bool = False) -> int:
         d, h = self.head_dim, self.kv_heads
         gate_weights = self.beta_weight.numel()
         gate_weights += (
@@ -1955,7 +1974,8 @@ class NativeRecurrentGates(nn.Module):
             if self.variant == "gdn"
             else self.decay_down.numel() + self.decay_up.numel()
         )
-        return 2 * gate_weights + 2 * (query_heads + 2 * h) * d * d
+        per_pass = 2 * gate_weights + 2 * (query_heads + 2 * h) * d * d
+        return (3 if backward else 1) * per_pass
 
 
 # ---------------------------------------------------------------------------
