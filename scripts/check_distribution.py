@@ -7,10 +7,12 @@ from pathlib import Path, PurePosixPath
 
 REQUIRED = {
     "archlab/evaluation/capability.py",
-    "archlab/reporting/paired_curves.py",
+    "archlab/evaluation/paired_curves.py",
     "archlab/training/admission.py",
     "archlab/training/runtime.py",
     "archlab/architectures/tilelang_attention.py",
+    "archlab/architectures/tilelang_quant.py",
+    "archlab/evaluation/transplant_report.py",
     "archlab/training/serving.py",
     "archlab/data/source-formatting-20260923.json",
     "archlab/prompts/capability_regression.yaml",

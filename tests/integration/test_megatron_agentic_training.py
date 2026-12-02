@@ -366,7 +366,7 @@ def test_native_forward_backward():
                                "temperature": torch.nested.nested_tensor([temperatures[0]], layout=torch.jagged)},
         data_format="bshd",
     )
-    from archlab.architectures.limite_head import chunked_logits_processor
+    from archlab.architectures.limite import chunked_logits_processor
 
     # Use the same bounded-head contract on the standalone native model. A
     # checkpointed tied BF16 head can change addition order; its mathematical

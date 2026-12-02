@@ -38,10 +38,8 @@ def test_atomic_json_can_preserve_insertion_order(tmp_path, ascii_only):
 
 
 LEGACY_WRITER_POLICIES = [
-    ("archlab.tracking.mlflow_sync", False),
-    ("archlab.tracking.mlflow_checkpoints", False),
-    ("archlab.tracking.rl_mlflow", False),
-    ("archlab.storage.checkpoint_retention", True),
+    ("archlab.training.tracking", False),
+    ("archlab.training.storage", True),
 ]
 
 

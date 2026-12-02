@@ -1,12 +1,13 @@
+# ruff: noqa: E741
 """Exact global 2-simplicial attention as container cuDNN attention over virtual queries.
 
 Row (i, t) is the virtual query q_i * k1_{i-t}; it attends query i's causal long
 keys as one head of an ordinary GQA layer with HQ * w query heads. Its log
-normalizer weights the joint softmax over t. Backward passes cuDNN the joint
-softmax delta through a corrected output O' = o + lambda * dO with
-dO . O' = weight * (do . out), so every input gradient is the joint-softmax
-gradient. TileLang kernels own the memory-bound combine and gradient gathers.
-Layout is [batch, sequence, heads, 128]; virtual rows are [batch, sequence, HQ*w, 128].
+normalizer weights the joint softmax over t. Backward normalizes upstream
+gradient tensors to unit RMS before BF16 virtual-row projection (eliminating
+small-gradient BF16 underflow and lambda*dO cancellation) and rescales exact
+first derivatives afterward. TileLang kernels own the memory-bound combine and
+gradient gathers. Layout is [batch, sequence, heads, 128].
 """
 
 import tilelang
@@ -43,7 +44,8 @@ def _combine(B, HQ, HK, W):
             for i, t in T.Parallel(BI, WP):
                 row = bx * BI + i
                 logit[i, t] = T.if_then_else(
-                    row < N and t <= row and t < W, LSE[b, h * W + t, row],
+                    row < N and t <= row and t < W,
+                    LSE[b, h * W + t, row],
                     T.if_then_else(row >= N and t == 0, 0, -T.infinity(T.float32)),
                 )
             T.reduce_max(logit, mx, dim=1)
@@ -58,8 +60,11 @@ def _combine(B, HQ, HK, W):
                 for i, d in T.Parallel(BI, D):
                     row = bx * BI + i
                     if row < N and t <= row:
-                        acc[i, d] += (weight[i, t] * V1[b, row - t, h // (HQ // HK), d].astype(T.float32)
-                                      * O[b, row, h * W + t, d].astype(T.float32))
+                        acc[i, d] += (
+                            weight[i, t]
+                            * V1[b, row - t, h // (HQ // HK), d].astype(T.float32)
+                            * O[b, row, h * W + t, d].astype(T.float32)
+                        )
             for i, d in T.Parallel(BI, D):
                 if bx * BI + i < N:
                     OUT[b, bx * BI + i, h, d] = acc[i, d]
@@ -109,8 +114,13 @@ def _prepare(B, HQ, HK, W):
                     valid = row < N and t <= row
                     do[i, d] = T.if_then_else(
                         valid,
-                        (weight[i, t] * grad[i, d] * V1[b, row - t, h // (HQ // HK), d].astype(T.float32))
-                        .astype(T.bfloat16).astype(T.float32),
+                        (
+                            weight[i, t]
+                            * grad[i, d]
+                            * V1[b, row - t, h // (HQ // HK), d].astype(T.float32)
+                        )
+                        .astype(T.bfloat16)
+                        .astype(T.float32),
                         0,
                     )
                     o[i, d] = T.if_then_else(valid, O[b, row, h * W + t, d].astype(T.float32), 0)
@@ -119,7 +129,9 @@ def _prepare(B, HQ, HK, W):
                 T.reduce_sum(product, dot, dim=1)
                 T.reduce_sum(square, norm, dim=1)
                 for i in T.Parallel(BI):
-                    lam[i] = T.if_then_else(norm[i] > 0, (weight[i, t] * delta[i] - dot[i]) / norm[i], 0)
+                    lam[i] = T.if_then_else(
+                        norm[i] > 1e-30, (weight[i, t] * delta[i] - dot[i]) / norm[i], 0
+                    )
                 for i, d in T.Parallel(BI, D):
                     row = bx * BI + i
                     if row < N:
@@ -146,8 +158,9 @@ def _query_gradient(B, HQ, HK, W):
                 for i, d in T.Parallel(BI, D):
                     row = bx * BI + i
                     if row < N and t <= row:
-                        acc[i, d] += (DA[b, row, h * W + t, d].astype(T.float32)
-                                      * K1[b, row - t, h // (HQ // HK), d].astype(T.float32))
+                        acc[i, d] += DA[b, row, h * W + t, d].astype(T.float32) * K1[
+                            b, row - t, h // (HQ // HK), d
+                        ].astype(T.float32)
             for i, d in T.Parallel(BI, D):
                 if bx * BI + i < N:
                     DQ[b, bx * BI + i, h, d] = acc[i, d]
@@ -182,10 +195,14 @@ def _key_gradient(B, HQ, HK, W):
                         row = bx * BI + j + t
                         h = hk * G + g
                         if row < N:
-                            dk[j, d] += (DA[b, row, h * W + t, d].astype(T.float32)
-                                         * Q[b, row, h, d].astype(T.float32))
-                            dv[j, d] += (WEIGHT[b, row, h, t] * GRAD[b, row, h, d].astype(T.float32)
-                                         * O[b, row, h * W + t, d].astype(T.float32))
+                            dk[j, d] += DA[b, row, h * W + t, d].astype(T.float32) * Q[
+                                b, row, h, d
+                            ].astype(T.float32)
+                            dv[j, d] += (
+                                WEIGHT[b, row, h, t]
+                                * GRAD[b, row, h, d].astype(T.float32)
+                                * O[b, row, h * W + t, d].astype(T.float32)
+                            )
             for j, d in T.Parallel(BI, D):
                 if bx * BI + j < N:
                     DK1[b, bx * BI + j, hk, d] = dk[j, d]
@@ -195,7 +212,6 @@ def _key_gradient(B, HQ, HK, W):
 
 
 def _virtual(q, k1, w):
-    """Virtual queries as cuDNN [B, HQ*w, N, D] views of contiguous [B, N, HQ*w, D] rows."""
     b, n, hq, d = q.shape
     hk = k1.shape[2]
     shifted = F.pad(k1, (0, 0, 0, 0, w - 1, 0)).unfold(1, w, 1).flip(-1).transpose(-1, -2)
@@ -204,17 +220,10 @@ def _virtual(q, k1, w):
 
 
 def _rows(x):
-    """cuDNN [B, H, N, D] result -> contiguous [B, N, H, D] rows."""
     return x.transpose(1, 2).contiguous()
 
 
 class _Band:
-    """cuDNN causal attention, or a sliding window as query chunks over overlapping keys.
-
-    Chunk c holds queries [cC, cC + C) and keys [cC - window + 1, cC + C); an additive
-    mask keeps each query's window and drops keys before position 0.
-    """
-
     def __init__(self, b, n, window, chunk, device, dtype):
         self.b, self.n, self.window = b, n, window
         self.causal = window >= n
@@ -231,7 +240,6 @@ class _Band:
         self.bias = bias[:, None].repeat(b, 1, 1, 1)
 
     def queries(self, x):
-        """[B, H, N, D] -> [B*chunks, H, C, D]."""
         if self.causal:
             return x
         h, d = x.shape[1], x.shape[3]
@@ -239,7 +247,6 @@ class _Band:
         return x.view(self.b, h, self.chunks, self.chunk, d).transpose(1, 2).reshape(-1, h, self.chunk, d)
 
     def keys(self, x):
-        """[B, H, N, D] -> [B*chunks, H, span, D]."""
         if self.causal:
             return x
         h, d = x.shape[1], x.shape[3]
@@ -258,7 +265,6 @@ class _Band:
         return out[:, :, self.window - 1 : self.window - 1 + self.n].to(x.dtype)
 
     def rows(self, x):
-        """Inverse of ``queries``."""
         if self.causal:
             return x
         h, d = x.shape[1], x.shape[3]
@@ -266,17 +272,31 @@ class _Band:
         return x.reshape(self.b, h, self.chunks * self.chunk, d)[:, :, : self.n]
 
     def forward(self, q, k, v, scale):
-        out, lse, *meta = _forward(self.queries(q), self.keys(k), self.keys(v), self.bias, True, 0.0,
-                                   self.causal, False, scale=scale)
+        out, lse, *meta = _forward(
+            self.queries(q), self.keys(k), self.keys(v), self.bias, True, 0.0, self.causal, False, scale=scale
+        )
         self.meta = meta[:6]
         return self.rows(out), self.rows(lse)
 
     def backward(self, do, q, k, v, out, lse, scale):
         cq, ck, mq, mk, seed, offset = self.meta
         dq, dk, dv = _backward(
-            self.queries(do), self.queries(q), self.keys(k), self.keys(v), self.queries(out),
-            self.queries(lse).contiguous(), seed, offset, self.bias, cq, ck, mq, mk, 0.0,
-            self.causal, scale=scale,
+            self.queries(do),
+            self.queries(q),
+            self.keys(k),
+            self.keys(v),
+            self.queries(out),
+            self.queries(lse).contiguous(),
+            seed,
+            offset,
+            self.bias,
+            cq,
+            ck,
+            mq,
+            mk,
+            0.0,
+            self.causal,
+            scale=scale,
         )
         return self.rows(dq), self.fold_keys(dk), self.fold_keys(dv)
 
@@ -300,24 +320,35 @@ class _VirtualSimplicial(torch.autograd.Function):
         band, (w, scale) = ctx.band, ctx.cfg
         b, _, hq, _ = q.shape
         hk = k1.shape[2]
-        grad = grad.to(q.dtype).contiguous()
-        do, corrected = _prepare(b, hq, hk, w)(grad, out, weight, o, v1)
+        # Unit-RMS normalization before BF16 virtual-row projection preserves exact
+        # homogeneity while preventing small-gradient BF16 underflow and lambda*dO cancellation.
+        grad_f = grad.float()
+        rms = grad_f.square().mean().sqrt()
+        inv_rms = torch.where(rms > 0, rms.reciprocal(), torch.zeros_like(rms))
+        grad_unit = (grad_f * inv_rms).to(q.dtype).contiguous()
+        do, corrected = _prepare(b, hq, hk, w)(grad_unit, out, weight, o, v1)
         da, dk2, dv2 = band.backward(
-            do.transpose(1, 2), _virtual(q, k1, w), k2.transpose(1, 2), v2.transpose(1, 2),
-            corrected.transpose(1, 2), lse.unsqueeze(-1), scale,
+            do.transpose(1, 2),
+            _virtual(q, k1, w),
+            k2.transpose(1, 2),
+            v2.transpose(1, 2),
+            corrected.transpose(1, 2),
+            lse.unsqueeze(-1),
+            scale,
         )
         da = _rows(da)
         dq = _query_gradient(b, hq, hk, w)(da, k1)
-        dk1, dv1 = _key_gradient(b, hq, hk, w)(da, q, grad, weight, o)
-        return dq, dk1, dk2.transpose(1, 2), dv1, dv2.transpose(1, 2), None, None, None, None
+        dk1, dv1 = _key_gradient(b, hq, hk, w)(da, q, grad_unit, weight, o)
+        dq = (dq.float() * rms).to(q.dtype)
+        dk1 = (dk1.float() * rms).to(k1.dtype)
+        dk2 = (dk2.transpose(1, 2).float() * rms).to(k2.dtype)
+        dv1 = (dv1.float() * rms).to(v1.dtype)
+        dv2 = (dv2.transpose(1, 2).float() * rms).to(v2.dtype)
+        return dq, dk1, dk2, dv1, dv2, None, None, None, None
 
 
 def virtual_simplicial(q, k1, k2, v1, v2, *, short_window, long_window, scale, chunk=512):
-    """Joint causal 2-simplicial softmax with ``reference_simplicial`` semantics.
-
-    Requires CUDA BF16 head_dim=128 inputs and 1 <= short_window <= long_window.
-    ``chunk`` sets the sliding-window query chunk; it changes scheduling, not semantics.
-    """
+    """Joint causal 2-simplicial softmax with ``reference_simplicial`` semantics."""
     if not 1 <= short_window <= min(long_window, q.shape[1]) or chunk < 1:
         raise ValueError("require 1 <= short_window <= min(long_window, sequence length)")
     if not q.is_cuda or any(x.dtype != torch.bfloat16 for x in (q, k1, k2, v1, v2)) or q.shape[-1] != D:

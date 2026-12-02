@@ -24,7 +24,7 @@ data:
   split_sha256: 73d3e170b5a10aea286cc79e786fab301f7dabecae3385cc022c7b8fc692e15b
   rendering: teacher chat template (system prompt with step-by-step and boxed-answer instruction);
     token-identical to the teacher's RL training prompts
-  sampler: archlab.preprocessing.limite_teacher_traces generate
+  sampler: archlab.data.limite_teacher_traces generate
   samples_per_problem: 8
   sampling: {temperature: 0.6, top_p: 0.95, top_k: -1, max_tokens: 32768, seed: 20261101}
   # RL142 ends responses with <|endoftext|> (151643), never <|im_end|>; it is supervised.

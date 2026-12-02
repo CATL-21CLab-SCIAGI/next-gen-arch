@@ -18,8 +18,8 @@ import math
 from pathlib import Path
 
 from archlab.artifacts import atomic_write_json, sha256_file
+from archlab.data.limite_teacher_traces import SERVING, completed
 from archlab.evaluation.limite_math import paired_cluster_bootstrap, pass_at_k, summarize_aime
-from archlab.preprocessing.limite_teacher_traces import SERVING, completed
 
 # Absolute bounds of the Limite serving-versus-learner contract (docs/TRAINING.md).
 MAXIMUM_ABSOLUTE_LOGRATIO = 0.5

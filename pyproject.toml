@@ -37,6 +37,7 @@ Issues = "https://github.com/CATL-21CLab-SCIAGI/next-gen-arch/issues"
 
 [project.scripts]
 archlab = "archlab.training.cli:main"
+archlab-pretrain = "archlab.training.pretrain:main"
 
 [project.entry-points."vllm.general_plugins"]
 archlab_limite = "archlab.training.serving:register"

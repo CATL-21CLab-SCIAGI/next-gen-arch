@@ -5,7 +5,7 @@ import unittest
 import torch
 from torch.nn import functional as F
 
-from archlab.architectures.triadic_attention import (
+from archlab.architectures.tilelang_delta import (
     SUPPORTED_FEATURE_DIMS,
     causal_conv,
     triadic_gdn_attention,
@@ -154,7 +154,8 @@ class TriadicAttentionTests(unittest.TestCase):
             return torch.randn(*shape, generator=generator, device=device)
 
         for features, (batch, length) in zip(
-            SUPPORTED_FEATURE_DIMS, [(2, 100), (1, 64), (1, 200), (2, 130), (1, 128), (1, 192)],
+            SUPPORTED_FEATURE_DIMS,
+            [(2, 100), (1, 64), (1, 200), (2, 130), (1, 128), (1, 192), (1, 160)],
             strict=True,
         ):
             q, k = [F.normalize(normal(batch, length, 2, 128), dim=-1).to(torch.bfloat16)

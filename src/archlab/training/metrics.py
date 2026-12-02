@@ -6,7 +6,7 @@ import os
 import time
 from collections import defaultdict
 
-from archlab.architectures.limite_cost import baseline_flops, converted_flops
+from archlab.architectures.limite import baseline_flops, converted_flops
 from archlab.artifacts import atomic_write_json
 
 B300_DENSE_BF16_FLOPS = 2.25e15

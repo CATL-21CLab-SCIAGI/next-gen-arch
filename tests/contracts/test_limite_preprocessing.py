@@ -2,7 +2,7 @@ import copy
 
 import pytest
 
-from archlab.preprocessing.limite import exclusion_reason, render_row
+from archlab.data.limite import exclusion_reason, render_row
 
 
 @pytest.mark.parametrize('change', [

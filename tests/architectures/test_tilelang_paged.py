@@ -3,7 +3,7 @@ import math
 import pytest
 import torch
 
-from archlab.architectures.simplicial_attention import reference_simplicial
+from archlab.architectures.tilelang_attention import reference_simplicial
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 

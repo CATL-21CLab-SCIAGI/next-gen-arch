@@ -1,3 +1,23 @@
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shlex
+import signal
+import socket
+import subprocess
+import time
+import uuid
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+
+from filelock import FileLock
+from omegaconf import OmegaConf
+
+from archlab.artifacts import atomic_write_json, sha256_file
+
 """Own one qualified RL arm and recover only explicitly retriable failures.
 
 Machine paths live in a JSON ArmSpec. Configuration changes require a new
@@ -5,21 +25,9 @@ qualification. An unresponsive PID is reported as stalled, never as progress.
 The supervisor does not resize pools or change scientific settings.
 """
 
-from __future__ import annotations
 
-import argparse
-import json
-import shlex
-import subprocess
-import time
-import uuid
-from dataclasses import dataclass
-from pathlib import Path
 
-from filelock import FileLock
-from omegaconf import OmegaConf
 
-from archlab.artifacts import atomic_write_json, sha256_file
 
 
 @dataclass(frozen=True)
@@ -172,6 +180,59 @@ def main(argv=None):
     parser.add_argument("--once", action="store_true")
     args = parser.parse_args(argv)
     return Arm(ArmSpec(**json.loads(args.spec.read_text()))).run(once=args.once)
+
+
+"""Supervise one command and publish its actual lifecycle for external tracking.
+
+This process does not restart jobs or interpret training metrics. The parent
+observes exit even if the child is killed before its own cleanup can run.
+"""
+
+
+
+
+def supervise(command, status_path, interval=30):
+    process = subprocess.Popen(command, stdin=subprocess.DEVNULL)
+    started = datetime.now(UTC).isoformat()
+    original_handlers = {}
+
+    def forward(signum, frame):
+        del frame
+        if process.poll() is None:
+            process.send_signal(signum)
+
+    for signum in (signal.SIGTERM, signal.SIGINT):
+        original_handlers[signum] = signal.signal(signum, forward)
+    try:
+        while True:
+            code = process.poll()
+            atomic_write_json(status_path, {
+                'state': 'running' if code is None else ('finished' if code == 0 else 'failed'),
+                'pid': process.pid, 'supervisor_pid': os.getpid(), 'hostname': socket.gethostname(),
+                'started_at_utc': started, 'observed_at_epoch': time.time(), 'exit_code': code,
+            })
+            if code is not None:
+                return code
+            try:
+                process.wait(timeout=interval)
+            except subprocess.TimeoutExpired:
+                pass
+    finally:
+        for signum, handler in original_handlers.items():
+            signal.signal(signum, handler)
+
+
+def process_status_main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--status', type=Path, required=True)
+    parser.add_argument('command', nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    command = args.command[1:] if args.command[:1] == ['--'] else args.command
+    if not command:
+        parser.error('a command is required after --')
+    if args.status.exists():
+        parser.error('status already exists; use a fresh run')
+    raise SystemExit(supervise(command, args.status))
 
 
 if __name__ == "__main__":

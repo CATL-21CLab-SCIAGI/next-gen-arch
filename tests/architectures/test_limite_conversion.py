@@ -10,14 +10,14 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from archlab.architectures.limite import upstream_classes
 from archlab.architectures.limite_conversion import (
     LimiteConversionConfig,
     LimiteSimplicialAttention,
     conversion_metadata,
     replace_limite_attention,
 )
-from archlab.architectures.limite_loader import upstream_classes
-from archlab.architectures.simplicial_attention import reference_simplicial
+from archlab.architectures.tilelang_attention import reference_simplicial
 
 
 @pytest.fixture

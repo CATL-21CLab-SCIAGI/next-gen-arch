@@ -158,7 +158,7 @@ def main():
     args = parser.parse_args()
     client = None
     if args.credentials:
-        from archlab.tracking.mlflow_sync import configure_client
+        from archlab.training.tracking import configure_client
 
         client = configure_client(args.credentials)
     published = None

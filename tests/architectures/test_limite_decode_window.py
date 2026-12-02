@@ -16,9 +16,10 @@ def test_fixed_cache_matches_native_inclusive_window_without_extra_slot(monkeypa
             pass
 
     monkeypatch.setitem(sys.modules, "transformers", SimpleNamespace(DynamicCache=DynamicCache))
-    path = Path(__file__).parents[2] / "src/archlab/architectures/limite_decode.py"
+    path = Path(__file__).parents[2] / "src/archlab/architectures/limite.py"
     spec = importlib.util.spec_from_file_location("_native_limite_decode_window", path)
     module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, module)
     spec.loader.exec_module(module)
     # Serialized history width1024 is converted to runtime span1025 by
     # publisher LimiteConfig, and DynamicSlidingWindowLayer retains1024past.
@@ -46,11 +47,12 @@ def test_interleaved_cache_global_updates_and_compaction_preserve_values(monkeyp
             pass
 
     monkeypatch.setitem(sys.modules, "transformers", SimpleNamespace(DynamicCache=DynamicCache))
-    from archlab.architectures.limite_decode_state import cache_rows
+    from archlab.architectures.limite import cache_rows
 
-    path = Path(__file__).parents[2] / "src/archlab/architectures/limite_decode.py"
+    path = Path(__file__).parents[2] / "src/archlab/architectures/limite.py"
     spec = importlib.util.spec_from_file_location("_native_limite_interleaved_cache", path)
     module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, module)
     spec.loader.exec_module(module)
     keys = torch.arange(3 * 2 * 7 * 4, dtype=torch.float32).reshape(3, 2, 7, 4)
     short = torch.arange(3 * 7 * 2 * 4, dtype=torch.float32).reshape(3, 7, 2, 4)

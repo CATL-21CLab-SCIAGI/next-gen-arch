@@ -22,7 +22,7 @@ proposed_data:
     name: rl142-verified-solutions-v2-draws32
     prompts: the same 5898 train prompts; held-out rows and order unchanged
     draws_per_prompt: 32        # 24 new draws, seeds disjoint from v1's
-    sampler: archlab.preprocessing.limite_teacher_traces generate under its pinned SERVING contract
+    sampler: archlab.data.limite_teacher_traces generate under its pinned SERVING contract
     selection: unchanged (symbolically correct, closed reasoning, natural <|endoftext|>)
     expected: {verified_rows: about 49500, supervised_tokens: about 0.71B}
     estimated_generation: about 6.5 h on 16 B300

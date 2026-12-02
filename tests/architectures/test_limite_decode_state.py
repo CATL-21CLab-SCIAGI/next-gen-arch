@@ -4,8 +4,7 @@ import pytest
 import torch
 from torch import nn
 
-from archlab.architectures.limite_decode_state import InferenceBuffers, cache_rows
-from archlab.architectures.limite_gqa import _DecodeInterface
+from archlab.architectures.limite import InferenceBuffers, _DecodeInterface, cache_rows
 
 
 class Folded(nn.Module):

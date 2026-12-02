@@ -7,6 +7,7 @@ import pytest
 import torch
 
 pytest.importorskip("megatron")
+pytest.importorskip("verl")
 
 import_module("archlab.training.megatron")
 
@@ -74,7 +75,7 @@ def test_bridge_maps_all_native_parameters_without_geometry_conversion(tmp_path,
 
 @pytest.mark.parametrize("variant", ["normal", "simplicial"])
 def test_provider_runs_tilelang_preludes_at_runtime_sequence_lengths(tmp_path, native, variant):
-    from archlab.architectures.limite_adapter import LimiteAdapterConfig, install_adapters
+    from archlab.architectures.limite_conversion import LimiteAdapterConfig, install_adapters
 
     model = install_adapters(native, LimiteAdapterConfig(variant=variant, attention_backend="tilelang"))
     actual = provider_for(model, tmp_path).provide()

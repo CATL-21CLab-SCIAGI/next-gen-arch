@@ -61,3 +61,18 @@ archlab resolve recipes/rl/limite_conversion_code.yaml --output "$ARCHLAB_OUTPUT
 SFT control. Its unchanged contract and existing callers remain available for
 reproducing the failed agentic pilot; it does not describe the replacement model.
 The legacy active math training source is separate and remains untouched.
+
+## Qwen3.8-Flash-Next NVFP4 & Mixer RL (`qwen38_moe_nvfp4_20261116.yaml`)
+
+Controlled 8x NVIDIA B300 GRPO/DAPO+TIS RL and AIME24-26 + Heldout-128 evaluation via
+`archlab.training.moe_rl` and `archlab.evaluation.moe_rl_report`:
+
+- Consumes vLLM `quantization="nvfp4_per_token"` (`Nvfp4OnlineMoEMethod` W4A4 NVFP4 routed-expert
+  kernels) with token-level Truncated Importance Sampling (`rollout_is_threshold: 2.0`) and
+  `k3_kl` mismatch telemetry, paired against BF16 rollout control.
+- Compares identical parent checkpoints, data order, token budgets, optimizer, and LR schedule
+  across `normal`, 2-simplicial (`short_window: 4`, TileLang kernel), and Triadic-GDN
+  (`triadic_feature_dim: 8`, TileLang kernel) mixers without modifying native MoE FFNs.
+- Qualify rollout speedup + parity first, then run the 4-arm campaign via:
+  `python -m archlab.training.moe_rl --qualify-rollout --campaign-dir results/rl/qwen38-moe-nvfp4-20261116 --recipe recipes/rl/qwen38_moe_nvfp4_20261116.yaml`
+  `python -m archlab.training.moe_rl --run-campaign --campaign-dir results/rl/qwen38-moe-nvfp4-20261116 --recipe recipes/rl/qwen38_moe_nvfp4_20261116.yaml`

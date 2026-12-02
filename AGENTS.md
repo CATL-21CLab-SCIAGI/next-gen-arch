@@ -45,6 +45,11 @@
   and use node-local scratch for temporary downloads and unpacked images. Verify
   the actual OSS mount before writing; never silently fall back to NAS. Preserve
   active jobs and reuse verified shared model copies rather than duplicating them.
+- Track file, directory and symlink counts alongside bytes during storage cleanup.
+  Use compact journals and manifests, keep temporary extracted images on node-local
+  scratch, and remove verified obsolete extracted trees after checking live readers.
+  Per-file offload links save NAS bytes but do not reduce its inode count; consolidate
+  cold trees only after verifying all contents and preserving required access paths.
 - Measure correctness and end-to-end throughput before claiming improvement.
   Report completed checks, observed progress and remaining limitations plainly.
   Hardware is NVIDIA B300 even when NVIDIA-SMI/NVML labels it L20D.

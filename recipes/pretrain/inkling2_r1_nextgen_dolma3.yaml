@@ -1,0 +1,44 @@
+# Portable experiment contract: Inkling2 r1-loop Next-Gen (CrossPass + VarLoop + LoomMatrixStream + Hybrid Higher-Order)
+experiment: inkling2-r1-nextgen-dolma3
+backend:
+  compute: tilelang-0.1.15
+  compile_backend: aot_eager
+dataset:
+  manifest: ${ARCHLAB_DOLMA3_MANIFEST}
+  val_split: final
+  eot_token_id: 50256
+  sequence: 2048
+model:
+  arch: inkling2
+  preset: r1-loop
+  loop_controller: cross_pass
+  varloop: true
+  matrix_stream: stack
+  matrix_visits: first
+  variant: hybrid_higher
+  simp_zero_init: true
+  short_window: 4
+  simplicial_kernel: key_owned
+  precision: nvfp4-4bit
+  quantize_trunk: moe_only
+  compensation_parameters: 0
+training:
+  world_size: 8
+  ep: false
+  microbatch: 16
+  accumulation: 2
+  steps: 120
+  optimizer: adamw
+  lr: 3.0e-4
+  schedule: wsd
+  min_lr_ratio: 0.05
+  weight_decay: 0.1
+  grad_clip: 1.0
+  head_chunk: 32768
+  eval_every: 40
+  eval_batches: 4
+  warmup_measure_steps: 2
+  seed: 42
+outputs:
+  output_dir: ${ARCHLAB_OUTPUT_DIR}
+  checkpoint_dir: ${ARCHLAB_CHECKPOINT_DIR}

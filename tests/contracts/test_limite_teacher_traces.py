@@ -5,7 +5,7 @@ from argparse import Namespace
 
 import pytest
 
-from archlab.preprocessing import limite_teacher_traces as traces
+from archlab.data import limite_teacher_traces as traces
 
 PROMPT = ("<|endoftext|><|im_start|>system\nYou are a helpful assistant.<|im_end|>\n"
           "<|im_start|>user\nFind 2+3.\n\nGive the answer in \\boxed{} format.<|im_end|>\n"

@@ -4,7 +4,8 @@ from pathlib import Path
 import pytest
 import torch
 
-from archlab.architectures.limite_adapter import (
+from archlab.architectures.limite import upstream_classes
+from archlab.architectures.limite_conversion import (
     AttentionPrelude,
     DeltaPrelude,
     LimiteAdapterConfig,
@@ -12,7 +13,6 @@ from archlab.architectures.limite_adapter import (
     prelude_parameters,
     set_normal_attention_kernel,
 )
-from archlab.architectures.limite_loader import upstream_classes
 
 GDN = LimiteAdapterConfig(variant="gdn", heads=5, attention_backend="reference")
 TRIADIC = LimiteAdapterConfig(variant="triadic", heads=5, feature_dim=4, attention_backend="reference",

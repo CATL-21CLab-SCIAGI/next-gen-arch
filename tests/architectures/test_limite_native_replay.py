@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from archlab.architectures.limite_replay import (
+from archlab.architectures.limite import (
     NativeReplayMask,
     _bounded_sdpa,
     _ReplayInterface,
@@ -93,7 +93,7 @@ def test_explicit_uncached_replay_does_not_require_optional_config_use_cache():
 
 def tiny_publisher():
     pytest.importorskip("transformers")
-    from archlab.architectures.limite_loader import upstream_classes
+    from archlab.architectures.limite import upstream_classes
 
     snapshot = Path("/mnt/oss/models/limite-1b-violetto-4cf321846e47")
     if not snapshot.exists():
@@ -153,7 +153,7 @@ def test_publisher_forward_backward_and_state_keys_unchanged(checkpoint_layers, 
 
 
 def test_publisher_replay_is_unpadded_and_decode_binding_survives():
-    from archlab.architectures.limite_gqa import set_native_decode_gqa
+    from archlab.architectures.limite import set_native_decode_gqa
 
     model = tiny_publisher()
     set_native_decode_gqa(model)
@@ -184,8 +184,8 @@ def test_publisher_replay_is_unpadded_and_decode_binding_survives():
 @pytest.mark.parametrize("variant,path", [("normal", "native"), ("normal", "tilelang"), ("simplicial", "tilelang")])
 @pytest.mark.parametrize("backend", ["sdpa_native", "sdpa_bounded"])
 def test_prelude_replay_retains_geometry_causality_and_accumulated_gradients(monkeypatch, variant, path, backend):
-    from archlab.architectures import limite_adapter as adapters
-    from archlab.architectures.simplicial_attention import reference_simplicial
+    from archlab.architectures import limite_conversion as adapters
+    from archlab.architectures.tilelang_attention import reference_simplicial
 
     def reference_reduction(module, q, k, v, mask, *, scaling, **kwargs):
         long = q.shape[2] if module.is_global else module.window_span

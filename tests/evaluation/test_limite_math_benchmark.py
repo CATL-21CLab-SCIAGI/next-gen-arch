@@ -155,8 +155,8 @@ def test_overlap_uses_verified_training_metadata_and_actual_cursor(tmp_path):
     import numpy as np
 
     from archlab.artifacts import sha256_file
+    from archlab.data.reuse import problem_key
     from archlab.evaluation.limite_math_overlap import audit_sft
-    from archlab.preprocessing.nemotron_math import problem_key
 
     source = tmp_path / 'source'
     part = source / 'parts' / 'one'

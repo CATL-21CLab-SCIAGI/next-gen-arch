@@ -6,7 +6,7 @@ import pytest
 import torch
 from torch import nn
 
-from archlab.architectures.limite_adapter import (
+from archlab.architectures.limite_conversion import (
     _AdapterInterface,
     _attention_forward_with_reduction,
 )

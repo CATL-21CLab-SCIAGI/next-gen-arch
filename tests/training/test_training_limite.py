@@ -10,12 +10,12 @@ pytest.importorskip("transformers")
 
 from transformers import AutoConfig, AutoModelForCausalLM
 
-from archlab.architectures.limite_adapter import (
+from archlab.architectures.limite import upstream_classes
+from archlab.architectures.limite_conversion import (
     LimiteAdapterConfig,
     install_adapters,
     set_trainable_mode,
 )
-from archlab.architectures.limite_loader import upstream_classes
 from archlab.artifacts import atomic_write_json, sha256_file
 from archlab.training import limite
 

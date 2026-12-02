@@ -5,6 +5,7 @@ bindings or launch overrides, and executable Python in `src/archlab`.
 
 | Directory | Purpose |
 | --- | --- |
+| [`pretrain/`](pretrain/) | Unified pure-TileLang pretraining & Limite conversion contracts (`archlab-pretrain`) |
 | [`sft/`](sft/) | Package-backed supervised training and recorded Limite studies |
 | [`rl/`](rl/) | Package-backed agentic RL; reusable harness contracts in `rl/harness/` |
 | [`eval/`](eval/) | Fixed evaluation protocols and budgets |

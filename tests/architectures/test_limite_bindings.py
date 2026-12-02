@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from archlab.architectures.limite_bindings import bind_native_forward
+from archlab.architectures.limite import bind_native_forward
 
 
 class OriginalInterface:

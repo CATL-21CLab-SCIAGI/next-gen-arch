@@ -5,12 +5,14 @@ import json
 
 import pytest
 
-from archlab.preprocessing.nemotron_math import file_sha, json_sha, write_json
-from archlab.preprocessing.reuse import (
+from archlab.artifacts import atomic_write_json
+from archlab.artifacts import sha256_file as file_sha
+from archlab.data.reuse import (
     LEGACY_IMPLEMENTATION_SHA256,
     LEGACY_RENDERER_SHA256,
     V3_IMPLEMENTATION_SHA256,
     V3_RENDERER_SHA256,
+    json_sha,
     reuse_part,
     validate_legacy_contract,
 )
@@ -65,7 +67,7 @@ def test_reuse_copies_checked_payloads_and_keeps_original_manifests(tmp_path, ex
         path.write_bytes(b"exclusion")
         files.append(dict(name=path.name, bytes=path.stat().st_size, sha256=file_sha(path)))
         manifest.update(excluded_documents=excluded, source_documents=1+excluded)
-    write_json(source / "READY.json", manifest)
+    atomic_write_json(source / "READY.json", manifest)
     original_marker = (source / "READY.json").read_bytes()
     settings = dict(contract_sha256="new-contract", reuse_completed=dict(
         directory=str(tmp_path / "old"), contract_sha256="old-contract",
@@ -85,7 +87,7 @@ def test_reuse_copies_checked_payloads_and_keeps_original_manifests(tmp_path, ex
         reuse_part(task, settings, local, output)
     changed = copy.deepcopy(manifest)
     changed["documents"] = 2
-    write_json(source / "READY.json", changed)
+    atomic_write_json(source / "READY.json", changed)
     with pytest.raises(ValueError, match="READY marker changed"):
         reuse_part(task, settings, local, output)
 

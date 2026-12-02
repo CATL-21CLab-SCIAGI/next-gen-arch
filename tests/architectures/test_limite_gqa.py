@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from archlab.architectures.limite_gqa import _DecodeInterface
+from archlab.architectures.limite import _DecodeInterface
 
 
 def reduction(fallback):
@@ -25,10 +25,9 @@ def test_training_keeps_publisher_reduction():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='container CUDA qualification')
 @pytest.mark.parametrize('is_global', [True, False])
-def test_flash_cache_valid_lengths_and_graph_replay(is_global):
-    pytest.importorskip('flash_attn')
+def test_sdpa_cache_valid_lengths_and_graph_replay(is_global):
     module = SimpleNamespace(training=False, _archlab_decode_gqa=True,
-                             _archlab_decode_backend='flash_attn_kvcache', is_global=is_global)
+                             _archlab_decode_backend='sdpa', is_global=is_global)
     call = reduction(lambda *_args, **_kwargs: pytest.fail('unexpected fallback'))
     q = torch.randn(3, 8, 1, 64, device='cuda', dtype=torch.bfloat16)
     k = torch.randn(3, 2, 1025, 64, device='cuda', dtype=torch.bfloat16)

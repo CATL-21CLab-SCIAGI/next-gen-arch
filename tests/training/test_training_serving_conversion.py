@@ -6,7 +6,7 @@ import pytest
 import torch
 from torch import nn
 
-from archlab.training import serving_conversion as bridge
+from archlab.training import serving as bridge
 
 
 def _oracle(q, k, v, short, *, scaling, long_window, short_window, decode=False):

@@ -16,7 +16,7 @@ from megatron.bridge.models.transformer_config import TransformerConfig
 from megatron.core.enums import ModelType
 from megatron.core.transformer.module import MegatronModule
 
-from archlab.architectures.limite_adapter import enable_runtime_sequence_attention
+from archlab.architectures.limite_conversion import enable_runtime_sequence_attention
 from archlab.training.limite import LimiteConfig, LimiteForCausalLM
 
 
@@ -59,7 +59,7 @@ class NativeLimiteModule(MegatronModule):
         if kwargs:
             raise ValueError(f"unsupported native Limite forward options: {sorted(kwargs)}")
         if logits_processor is not None:
-            from archlab.architectures.limite_head import chunked_logits_processor
+            from archlab.architectures.limite import chunked_logits_processor
 
             publisher = self.policy.policy
             if self.policy.config.conversion:

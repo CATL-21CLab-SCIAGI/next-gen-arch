@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from archlab.architectures.limite_cost import (
+from archlab.architectures.limite import (
     baseline_flops,
     causal_pairs,
     causal_triples,
@@ -120,7 +120,7 @@ def test_actual_publisher_mask_matches_loaded_window_ledger(length, runtime_wind
     snapshot = Path("/mnt/oss/models/limite-1b-base-cc612bafcd4a")
     if not snapshot.exists():
         pytest.skip("verified native publisher snapshot is not installed")
-    from archlab.architectures.limite_loader import upstream_classes
+    from archlab.architectures.limite import upstream_classes
 
     config_class, model_class = upstream_classes(snapshot)
     config = config_class(**json.loads((snapshot / "config.json").read_text()))

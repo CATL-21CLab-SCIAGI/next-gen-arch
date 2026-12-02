@@ -4,7 +4,7 @@ import unittest
 
 import torch
 
-from archlab.architectures.simplicial_attention import reference_simplicial
+from archlab.architectures.tilelang_attention import reference_simplicial
 
 
 class SimplicialOracleTests(unittest.TestCase):

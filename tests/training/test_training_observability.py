@@ -131,7 +131,7 @@ def test_multi_segment_sessions_are_not_extra_grpo_samples():
 
 
 def test_variable_length_flops_uses_native_geometry():
-    from archlab.architectures.limite_cost import baseline_flops
+    from archlab.architectures.limite import baseline_flops
     from tests.architectures.test_limite_performance import native_config
 
     config = native_config()

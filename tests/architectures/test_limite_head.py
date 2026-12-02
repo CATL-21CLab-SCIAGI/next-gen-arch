@@ -4,7 +4,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from archlab.architectures.limite_head import chunked_logits_processor
+from archlab.architectures.limite import chunked_logits_processor
 
 
 def processor(logits, *, label, temperature):

@@ -83,7 +83,7 @@ success in an executable agent harness remains the acceptance criterion before R
 `limite_teacher_preludes.yaml` executes the adapter phase of
 `recipes/sft/limite/higher_order_preludes_math.yaml`: each arm trains only the
 zero-output preludes inserted into its own base export (`trainable_mode=adapter`)
-on verified RL142 solutions prepared by `archlab.preprocessing.limite_teacher_traces`.
+on verified RL142 solutions prepared by `archlab.data.limite_teacher_traces`.
 Override `insertion={...}` with the arm's exported prelude geometry and
 `settings.trainer.seed`; `trainable_mode=full insertion={}` selects the
 uninserted baseline. RL142 supervision ends with its native `<|endoftext|>`

@@ -1,0 +1,101 @@
+schema_version: 1
+name: qwen38-moe-nvfp4-20261116
+purpose: >
+  Controlled 4-bit W4A4 NVFP4 online MoE rollout speedup qualification and
+  matched GRPO RL comparison of Qwen3.8-Flash-Next (normal, 2-simplicial,
+  Triadic-GDN) on 8x NVIDIA B300.
+
+hardware:
+  gpu_model: NVIDIA B300 (mislabeled L20D by NVML)
+  gpus_per_node: 8
+  bf16_dense_peak_flops_per_gpu: 2250000000000000.0
+
+model:
+  parent_checkpoint_candidates:
+    - /tmp/qwen38-local-cache/Qwen3.8-Flash-Next
+    - /mnt/oss-modelscope/modelscope/Qwen/Qwen3.8-Flash-Next
+    - /mnt/oss-modelscope/Qwen/Qwen3.8-Flash-Next
+  modelopt_reference_candidates:
+    - /mnt/oss-modelscope/modelscope/Inferact/Qwen3.8-Flash-Next-NVFP4
+    - /mnt/oss-modelscope/Inferact/Qwen3.8-Flash-Next-NVFP4
+  variant_defaults:
+    short_window: 4
+    long_window: 512
+    simplicial_kernel: virtual
+    triadic_feature_dim: 8
+
+data:
+  train_jsonl: results/limite/limite-base-rl-20260929/data/train.jsonl
+  heldout_jsonl: results/limite/limite-base-rl-20260929/data/heldout.jsonl
+  aime24_jsonl: /mnt/oss/zhizhou/zhizhou-slime-assets/aime-2024/aime-2024.jsonl
+  aime26_jsonl: results/limite/limite-aime26-pipeline-20261003/bundle/cases.jsonl
+  chat_template: checkpoint-bundled Qwen3.8-Flash-Next native enable_thinking=True
+  reasoning_effort: medium
+
+qualification:
+  length_sweep_max_tokens: [1024, 2048, 3072, 4096]
+  sweep_batch_prompts: 32
+  verify_indexer_exactness: true
+  verify_step0_equivalence: true
+  verify_live_refit: true
+
+rl:
+  algorithm: dapo_grpo_tis
+  steps: 12
+  prompts_per_step: 16
+  group_size: 4
+  max_prompt_tokens: 1024
+  max_new_tokens: 3584
+  temperature: 0.6
+  top_p: 1.0
+  clip_low: 0.2
+  clip_high: 0.28
+  rollout_is_threshold: 2.0
+  optimizer: AdamW
+  lr: 2.0e-5
+  weight_decay: 0.0
+  warmup_steps: 2
+  max_grad_norm: 1.0
+  train_targets: all_sequence_mixers_branches_and_routers
+  freeze_moe_experts: true
+  seed: 20261116
+
+vllm:
+  data_parallel_size: 4
+  tensor_parallel_size: 2
+  enable_expert_parallel: true
+  distributed_executor_backend: mp
+  gpu_memory_utilization: 0.38
+  kv_cache_memory_bytes: 8589934592
+  max_model_len: 5120
+  max_num_seqs: 64
+  enable_prefix_caching: false
+  mamba_cache_mode: none
+  enforce_eager: false
+  cudagraph_mode: FULL_AND_PIECEWISE
+
+eval:
+  heldout_samples_per_problem: 1
+  aime_samples_per_problem: 2
+  max_new_tokens: 4096
+  temperature: 0.6
+  top_p: 1.0
+  seed: 20261002
+
+arms:
+  - arm_name: qwen38_normal_bf16
+    variant: normal
+    rollout_precision: bf16
+  - arm_name: qwen38_normal_nvfp4
+    variant: normal
+    rollout_precision: nvfp4_per_token
+  - arm_name: qwen38_simp_nvfp4
+    variant: simp
+    short_window: 4
+    long_window: 512
+    simplicial_kernel: virtual
+    rollout_precision: nvfp4_per_token
+  - arm_name: qwen38_triadic_nvfp4
+    variant: triadic
+    triadic_feature_dim: 8
+    rollout_precision: nvfp4_per_token

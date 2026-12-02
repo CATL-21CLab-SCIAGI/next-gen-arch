@@ -20,19 +20,17 @@ from safetensors.torch import load_model as load_safetensors_model
 from safetensors.torch import save_model as save_safetensors_model
 from transformers import AutoConfig, AutoModelForCausalLM, PretrainedConfig, PreTrainedModel
 
-from archlab.architectures.limite_adapter import (
+from archlab.architectures.limite import load_model, upstream_classes
+from archlab.architectures.limite_conversion import (
     LimiteAdapterConfig,
+    LimiteConversionConfig,
+    conversion_metadata,
     insertion_metadata,
     install_adapters,
+    replace_limite_attention,
     set_normal_attention_kernel,
     set_trainable_mode,
 )
-from archlab.architectures.limite_conversion import (
-    LimiteConversionConfig,
-    conversion_metadata,
-    replace_limite_attention,
-)
-from archlab.architectures.limite_loader import load_model, upstream_classes
 from archlab.artifacts import atomic_write_json, sha256_file
 from archlab.training.limite_artifacts import (
     tensor_inventory,
