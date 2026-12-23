@@ -10,6 +10,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint as grad_checkpoint
 
+from archlab.architectures import tilelang_quant as _tlq
 from archlab.architectures.components import (
     BlockAttentionResidual,
     CrossPassLoopLayer,
@@ -49,6 +50,70 @@ from archlab.architectures.inkling2_vision import (
 )
 from archlab.architectures.tilelang_attention import inkling2_attention, inkling2_sparse_attention
 from archlab.architectures.tilelang_ops import tl_sigmoid_mul
+
+
+def _is_plain_bf16_linear(mod: nn.Module) -> bool:
+    return type(mod) is nn.Linear and mod.bias is None and mod.weight.dtype == torch.bfloat16
+
+
+class _FusedAlignedProjectionsFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, pad_last: int, *weights: torch.Tensor):
+        sizes = tuple(int(w.shape[0]) for w in weights)
+        use_cache = _tlq._WEIGHT_CACHE_ACTIVE and not torch.compiler.is_compiling()
+        key = (
+            ("ink2_fused_proj", _tlq._OPTIM_STEP_VERSION, int(pad_last), tuple((int(w.data_ptr()), int(w._version)) for w in weights))
+            if use_cache
+            else None
+        )
+        w_pack = _tlq._WEIGHT_QUANT_CACHE.get(key) if key is not None else None
+        if w_pack is None:
+            if pad_last > 0:
+                pad_w = weights[0].new_zeros((int(pad_last), weights[0].shape[1]))
+                w_pack = torch.cat((*weights, pad_w), dim=0)
+            else:
+                w_pack = torch.cat(weights, dim=0)
+            if key is not None:
+                _tlq._WEIGHT_QUANT_CACHE[key] = w_pack
+        x_2d = x.reshape(-1, x.shape[-1])
+        y_2d = torch.mm(x_2d, w_pack.t())
+        ctx.save_for_backward(x_2d, w_pack)
+        ctx.x_shape = x.shape
+        ctx.sizes = sizes
+        ctx.pad_last = int(pad_last)
+        if pad_last > 0:
+            y_2d = y_2d[:, :-int(pad_last)]
+        return y_2d.view(*x.shape[:-1], sum(sizes)).split(sizes, dim=-1)
+
+    @staticmethod
+    def backward(ctx, *dys):
+        x_2d, w_pack = ctx.saved_tensors
+        dy_pad = x_2d.new_empty((x_2d.shape[0], w_pack.shape[0]))
+        off = 0
+        for d, s in zip(dys, ctx.sizes, strict=True):
+            if d is None:
+                dy_pad[:, off : off + s].zero_()
+            else:
+                dy_pad[:, off : off + s].copy_(d.reshape(-1, s))
+            off += s
+        if ctx.pad_last > 0:
+            dy_pad[:, off:].zero_()
+        dx = torch.mm(dy_pad, w_pack).view(ctx.x_shape) if ctx.needs_input_grad[0] else None
+        if any(ctx.needs_input_grad[2:]):
+            dw_pack = torch.mm(dy_pad.t(), x_2d)
+            if ctx.pad_last > 0:
+                dw_pack = dw_pack[:-ctx.pad_last]
+            dws = dw_pack.split(ctx.sizes, dim=0)
+            dw_out = tuple(dw if need else None for dw, need in zip(dws, ctx.needs_input_grad[2:], strict=True))
+        else:
+            dw_out = (None,) * len(ctx.sizes)
+        return (dx, None, *dw_out)
+
+
+def _fused_aligned_projections(x: torch.Tensor, mods: tuple[nn.Linear, ...]) -> tuple[torch.Tensor, ...]:
+    total_out = sum(int(m.weight.shape[0]) for m in mods)
+    pad_last = (-total_out) % 16
+    return _FusedAlignedProjectionsFn.apply(x, pad_last, *(m.weight for m in mods))
 
 
 def _resolve_async_layers(
@@ -148,6 +213,26 @@ class NativeInkling2Config:
             n_layers_per_attn_res_block=4, global_interval=4, loop_core_start=3, loop_core_end=9,
             loop_num_passes=3, loop_gate_rank=64,
         ),
+        "r1-loop-201k": dict(
+            vocab_size=201024, unpadded_vocab_size=200058, hidden_size=1024, moe_intermediate_size=512,
+            eos_token_id=200006, image_token_id=200054, pad_token_id=199999,
+            num_hidden_layers=12, num_attention_heads=8, num_key_value_heads=2, head_dim=128,
+            swa_num_attention_heads=8, swa_num_key_value_heads=2, swa_head_dim=128, sliding_window_size=512,
+            d_rel=16, rel_extent=512, n_routed_experts=32, num_experts_per_tok=4, route_scale=4.0,
+            n_layers_per_attn_res_block=4, global_interval=4, loop_core_start=3, loop_core_end=9,
+            loop_num_passes=3, loop_gate_rank=64, loop_controller="cross_pass",
+            log_scaling_n_floor=8192, max_position_embeddings=131072,
+        ),
+        "r1.5-loop": dict(
+            vocab_size=201024, unpadded_vocab_size=200058, hidden_size=1280, moe_intermediate_size=640,
+            eos_token_id=200006, image_token_id=200054, pad_token_id=199999,
+            num_hidden_layers=16, num_attention_heads=10, num_key_value_heads=2, head_dim=128,
+            swa_num_attention_heads=10, swa_num_key_value_heads=2, swa_head_dim=128, sliding_window_size=512,
+            d_rel=16, rel_extent=512, n_routed_experts=48, num_experts_per_tok=4, route_scale=4.0,
+            n_layers_per_attn_res_block=4, global_interval=4, loop_core_start=4, loop_core_end=12,
+            loop_num_passes=3, loop_gate_rank=64, loop_controller="cross_pass",
+            log_scaling_n_floor=8192, max_position_embeddings=131072,
+        ),
         "r2-loop": dict(
             vocab_size=50304, unpadded_vocab_size=50257, hidden_size=1536, moe_intermediate_size=768,
             num_hidden_layers=18, num_attention_heads=12, num_key_value_heads=4, head_dim=128,
@@ -216,7 +301,13 @@ class NativeInkling2Config:
             async_token_shift=0, async_layer_shift=0, async_layers="global",
             async_prefix_size=512, sparse_topk=64, async_stream_overlap=False,
         )
-        base.update(self.PRESETS[preset])
+        preset_cfg = self.PRESETS[preset]
+        base.update(preset_cfg)
+        if "eos_token_id" not in preset_cfg and overrides.get("eos_token_id") is None and int(base["vocab_size"]) <= 50304:
+            vs = int(base["vocab_size"])
+            base["eos_token_id"] = min(vs - 1, 50256)
+            base["image_token_id"] = min(vs - 1, 50255)
+            base["pad_token_id"] = min(vs - 1, 50256)
         for k, v in overrides.items():
             if v is not None:
                 base[k] = v
@@ -319,13 +410,35 @@ class Inkling2SlidingAttention(_Inkling2AttentionBase):
         dtype = hidden_states.dtype
         kh = hidden_states if key_hidden_states is None else key_hidden_states
         vh = hidden_states if value_hidden_states is None else value_hidden_states
-        qp = self.q_proj(hidden_states).view(b, s, self.num_heads, self.head_dim)
-        kp = self.k_sconv(self.k_proj(kh)).view(b, s, self.num_key_value_heads, self.head_dim)
-        vp = self.v_sconv(self.v_proj(vh)).view(b, s, self.num_key_value_heads, self.head_dim)
+        normal_bf16 = (not self.use_simplicial) and (not self.use_triadic) and hidden_states.is_cuda and dtype == torch.bfloat16
+        r_raw = sink_raw = None
+        if normal_bf16 and kh is hidden_states and vh is hidden_states and all(
+            _is_plain_bf16_linear(m) for m in (self.q_proj, self.k_proj, self.v_proj, self.gate_proj, self.r_proj, self.sink_proj)
+        ):
+            qp_raw, kp_raw, vp_raw, gate, r_raw, sink_raw = _fused_aligned_projections(
+                hidden_states, (self.q_proj, self.k_proj, self.v_proj, self.gate_proj, self.r_proj, self.sink_proj)
+            )
+        elif normal_bf16 and all(
+            _is_plain_bf16_linear(m) for m in (self.q_proj, self.gate_proj, self.r_proj, self.sink_proj)
+        ):
+            qp_raw, gate, r_raw, sink_raw = _fused_aligned_projections(
+                hidden_states, (self.q_proj, self.gate_proj, self.r_proj, self.sink_proj)
+            )
+            if kh is vh and _is_plain_bf16_linear(self.k_proj) and _is_plain_bf16_linear(self.v_proj):
+                kp_raw, vp_raw = _fused_aligned_projections(kh, (self.k_proj, self.v_proj))
+            else:
+                kp_raw, vp_raw = self.k_proj(kh), self.v_proj(vh)
+        else:
+            qp_raw, kp_raw, vp_raw = self.q_proj(hidden_states), self.k_proj(kh), self.v_proj(vh)
+            gate = self.gate_proj(hidden_states)
+            if normal_bf16 and _is_plain_bf16_linear(self.r_proj) and _is_plain_bf16_linear(self.sink_proj):
+                r_raw, sink_raw = _fused_aligned_projections(hidden_states, (self.r_proj, self.sink_proj))
+        qp = qp_raw.view(b, s, self.num_heads, self.head_dim)
+        kp = self.k_sconv(kp_raw).view(b, s, self.num_key_value_heads, self.head_dim)
+        vp = self.v_sconv(vp_raw).view(b, s, self.num_key_value_heads, self.head_dim)
         if loom is not None:
             qp, kp, vp = loom.project(qp, kp, vp)
         q, k, v = self.q_l2_clip(qp), self.k_l2_clip(kp), self.v_norm(vp)
-        gate = self.gate_proj(hidden_states)
         if self.use_simplicial:
             attn_out = forward_simplicial_branch(
                 kh, q, k, v, self.short_kv_proj, self.num_key_value_heads, self.head_dim,
@@ -334,9 +447,11 @@ class Inkling2SlidingAttention(_Inkling2AttentionBase):
         elif self.use_triadic:
             attn_out = forward_triadic_branch(self, hidden_states, q, k, v, self.scaling, doc_id=doc_id)
         else:
-            qr = self.rel_l2_clip(self.r_proj(hidden_states).view(b, s, self.num_heads, -1))
+            if r_raw is None:
+                r_raw, sink_raw = self.r_proj(hidden_states), self.sink_proj(hidden_states)
+            qr = self.rel_l2_clip(r_raw.view(b, s, self.num_heads, -1))
             attn_out = inkling2_attention(
-                q, k, v, self.sink_proj(hidden_states), self.sliding_window, self.scaling,
+                q, k, v, sink_raw, self.sliding_window, self.scaling,
                 qr=qr, rproj=self.rel_logits_proj.proj.to(qr.dtype), doc_id=doc_id,
             )
         attn_flat = attn_out.to(dtype).reshape(b, s, -1)
@@ -379,18 +494,44 @@ class Inkling2FullAttention(_Inkling2AttentionBase):
     ) -> torch.Tensor:
         b, s, _ = hidden_states.shape
         dtype = hidden_states.dtype
-        qp = self.q_proj(hidden_states).view(b, s, self.num_heads, self.head_dim)
-        kp = self.k_sconv(self.k_proj(key_hidden_states), key_hidden_states).view(
+        normal_bf16 = hidden_states.is_cuda and dtype == torch.bfloat16
+        r_raw = sink_raw = None
+        if normal_bf16 and key_hidden_states is hidden_states and value_hidden_states is hidden_states and all(
+            _is_plain_bf16_linear(m) for m in (self.q_proj, self.k_proj, self.v_proj, self.gate_proj, self.r_proj, self.sink_proj)
+        ):
+            qp_raw, kp_raw, vp_raw, gate, r_raw, sink_raw = _fused_aligned_projections(
+                hidden_states, (self.q_proj, self.k_proj, self.v_proj, self.gate_proj, self.r_proj, self.sink_proj)
+            )
+        elif normal_bf16 and all(
+            _is_plain_bf16_linear(m) for m in (self.q_proj, self.gate_proj, self.r_proj, self.sink_proj)
+        ):
+            qp_raw, gate, r_raw, sink_raw = _fused_aligned_projections(
+                hidden_states, (self.q_proj, self.gate_proj, self.r_proj, self.sink_proj)
+            )
+            if key_hidden_states is value_hidden_states and _is_plain_bf16_linear(self.k_proj) and _is_plain_bf16_linear(self.v_proj):
+                kp_raw, vp_raw = _fused_aligned_projections(key_hidden_states, (self.k_proj, self.v_proj))
+            else:
+                kp_raw, vp_raw = self.k_proj(key_hidden_states), self.v_proj(value_hidden_states)
+        else:
+            qp_raw = self.q_proj(hidden_states)
+            kp_raw = self.k_proj(key_hidden_states)
+            vp_raw = self.v_proj(value_hidden_states)
+            gate = self.gate_proj(hidden_states)
+            if normal_bf16 and _is_plain_bf16_linear(self.r_proj) and _is_plain_bf16_linear(self.sink_proj):
+                r_raw, sink_raw = _fused_aligned_projections(hidden_states, (self.r_proj, self.sink_proj))
+        qp = qp_raw.view(b, s, self.num_heads, self.head_dim)
+        kp = self.k_sconv(kp_raw, key_hidden_states).view(
             b, s, self.num_key_value_heads, self.head_dim
         )
-        vp = self.v_sconv(self.v_proj(value_hidden_states), value_hidden_states).view(
+        vp = self.v_sconv(vp_raw, value_hidden_states).view(
             b, s, self.num_key_value_heads, self.head_dim
         )
         if loom is not None:
             qp, kp, vp = loom.project(qp, kp, vp)
         q, k, v = self.q_l2_clip(qp), self.k_l2_clip(kp), self.v_norm(vp)
-        gate = self.gate_proj(hidden_states)
-        r_proj = self.rel_l2_clip(self.r_proj(hidden_states).view(b, s, self.num_heads, -1))
+        if r_raw is None:
+            r_raw, sink_raw = self.r_proj(hidden_states), self.sink_proj(hidden_states)
+        r_proj = self.rel_l2_clip(r_raw.view(b, s, self.num_heads, -1))
         if position_ids is None and s <= int(self.config.log_scaling_n_floor):
             rel_states = r_proj.to(q.dtype)
         else:
@@ -409,7 +550,7 @@ class Inkling2FullAttention(_Inkling2AttentionBase):
                 rel_states = (r_proj.float() * tau).to(q.dtype)
         if self.use_sparse:
             attn_out = inkling2_sparse_attention(
-                q, k, v, self.sink_proj(hidden_states),
+                q, k, v, sink_raw,
                 prefix_size=int(getattr(self.config, "async_prefix_size", 512)),
                 window_size=int(self.config.sliding_window_size),
                 topk=int(getattr(self.config, "sparse_topk", 64)),
@@ -420,7 +561,7 @@ class Inkling2FullAttention(_Inkling2AttentionBase):
             )
         else:
             attn_out = inkling2_attention(
-                q, k, v, self.sink_proj(hidden_states), 0, self.scaling,
+                q, k, v, sink_raw, 0, self.scaling,
                 qr=rel_states, rproj=self.rel_logits_proj.proj.to(rel_states.dtype), doc_id=doc_id,
             )
         if self.use_simplicial:
@@ -451,11 +592,11 @@ class _Inkling2DecoderLayer(nn.Module):
         self.async_layer_shift = int(getattr(config, "async_layer_shift", 0)) if self.is_async_attn else 0
         self.is_block_boundary = (layer_idx % int(config.n_layers_per_attn_res_block)) == 0
         self.attention_input = (
-            BlockAttentionResidual(config.hidden_size, eps=config.rms_norm_eps, gated=False, num_queries=(3 if full else 1))
+            BlockAttentionResidual(config.hidden_size, eps=config.rms_norm_eps, gated=False, num_queries=(3 if full else 1), out_bf16=True)
             if layer_idx > 0
             else None
         )
-        self.mlp_input = BlockAttentionResidual(config.hidden_size, eps=config.rms_norm_eps, gated=False, num_queries=1)
+        self.mlp_input = BlockAttentionResidual(config.hidden_size, eps=config.rms_norm_eps, gated=False, num_queries=1, out_bf16=True)
         self.self_attn = (Inkling2FullAttention if full else Inkling2SlidingAttention)(config, layer_idx)
         self.mlp = SparseMoeBlock(
             config.hidden_size,
@@ -500,8 +641,7 @@ class _Inkling2DecoderLayer(nn.Module):
                 else self.attention_input(block_states, hidden_states)
             )
             if loop_ctx is not None:
-                c, ms = loop_ctx[0].controllers, loop_ctx[1]
-                q_h, k_h, v_h = c[0](q_h, ms[0]), c[1](k_h, ms[1]), c[2](v_h, ms[2])
+                q_h, k_h, v_h = loop_ctx[0].forward_qkv(q_h, k_h, v_h, loop_ctx[1], shared_qkv_input=False)
             attn_out = self.self_attn(
                 self.q_input_layernorm(q_h, force_bf16=fb),
                 self.k_input_layernorm(k_h, force_bf16=fb),
@@ -513,14 +653,9 @@ class _Inkling2DecoderLayer(nn.Module):
         else:
             h_in = hidden_states if self.attention_input is None else self.attention_input(block_states, hidden_states)
             if loop_ctx is not None:
-                c, ms = loop_ctx[0].controllers, loop_ctx[1]
-                attn_out = self.self_attn(
-                    self.input_layernorm(c[0](h_in, ms[0]), force_bf16=fb),
-                    self.input_layernorm(c[1](h_in, ms[1]), force_bf16=fb),
-                    self.input_layernorm(c[2](h_in, ms[2]), force_bf16=fb),
-                    loom=loom,
-                    doc_id=doc_id,
-                )
+                qkv_h = loop_ctx[0].forward_qkv(h_in, h_in, h_in, loop_ctx[1], shared_qkv_input=True, return_stacked=True)
+                q_n, k_n, v_n = self.input_layernorm(qkv_h, force_bf16=fb).unbind(0)
+                attn_out = self.self_attn(q_n, k_n, v_n, loom=loom, doc_id=doc_id)
             else:
                 attn_out = self.self_attn(self.input_layernorm(h_in, force_bf16=fb), loom=loom, doc_id=doc_id)
         if self.async_token_shift > 0:
@@ -648,7 +783,7 @@ class Inkling2TextModel(nn.Module):
                     else (lambda: LoopGate(config.hidden_size, rank))
                 )
                 self.loop_gates = nn.ModuleList([ctrl_cls() for _ in range(n_gates)])
-        self.final_input = BlockAttentionResidual(config.hidden_size, eps=config.rms_norm_eps, gated=False, num_queries=1)
+        self.final_input = BlockAttentionResidual(config.hidden_size, eps=config.rms_norm_eps, gated=False, num_queries=1, out_bf16=True)
         self.norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.matrix_stream = self.matrix_shape = self.matrix_active = self.visit_gains = None
         if str(getattr(config, "matrix_stream", "none")) == "stack":

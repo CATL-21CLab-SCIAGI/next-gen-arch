@@ -1403,7 +1403,7 @@ __device__ __forceinline__ void bar_load_v4(const void* blk_ptr, const void* par
     else ld_v4<PART_BF16>(part_ptr, static_cast<size_t>(row) * H + d, out);
 }
 
-template <bool BLK_BF16, bool PART_BF16, bool Q_BF16, int Q>
+template <bool BLK_BF16, bool PART_BF16, bool Q_BF16, int Q, bool OUT_BF16 = false>
 __device__ __forceinline__ void ink2_block_attn_res_fwd_row(
     const void* blk_ptr, const void* part_ptr, const void* q_ptr, const void* out_ptr,
     int M, int K_blk, int H, float eps
@@ -1416,7 +1416,22 @@ __device__ __forceinline__ void ink2_block_attn_res_fwd_row(
         #pragma unroll
         for (int q = 0; q < Q; ++q) l_dot[q][r] = 0.0f;
     }
-    if ((H & 3) == 0) {
+    const bool reg_cache = ((H & 3) == 0) && (H <= 3072) && (R <= 6);
+    float sv_c[3][6][4];
+    if (reg_cache) {
+        for (int d = tx * 4, it = 0; d < H; d += 1024, ++it) {
+            float qv[Q][4];
+            #pragma unroll
+            for (int q = 0; q < Q; ++q) ld_v4<Q_BF16>(q_ptr, static_cast<size_t>(q) * H + d, qv[q]);
+            for (int r = 0; r < R; ++r) {
+                float* sv = sv_c[it][r];
+                bar_load_v4<BLK_BF16, PART_BF16>(blk_ptr, part_ptr, row, r, d, K_blk, H, sv);
+                l_ss[r] += sv[0] * sv[0] + sv[1] * sv[1] + sv[2] * sv[2] + sv[3] * sv[3];
+                #pragma unroll
+                for (int q = 0; q < Q; ++q) l_dot[q][r] += qv[q][0] * sv[0] + qv[q][1] * sv[1] + qv[q][2] * sv[2] + qv[q][3] * sv[3];
+            }
+        }
+    } else if ((H & 3) == 0) {
         for (int d = tx * 4; d < H; d += 1024) {
             float qv[Q][4];
             #pragma unroll
@@ -1477,7 +1492,24 @@ __device__ __forceinline__ void ink2_block_attn_res_fwd_row(
         }
     }
     __syncthreads();
-    if ((H & 3) == 0) {
+    if (reg_cache) {
+        for (int d = tx * 4, it = 0; d < H; d += 1024, ++it) {
+            float out_q[Q][4];
+            #pragma unroll
+            for (int q = 0; q < Q; ++q) { out_q[q][0] = out_q[q][1] = out_q[q][2] = out_q[q][3] = 0.0f; }
+            for (int r = 0; r < R; ++r) {
+                const float* sv = sv_c[it][r];
+                #pragma unroll
+                for (int q = 0; q < Q; ++q) {
+                    float wq = s_weight[q][r];
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) out_q[q][k] += wq * sv[k];
+                }
+            }
+            #pragma unroll
+            for (int q = 0; q < Q; ++q) st_v4<OUT_BF16>(out_ptr, (static_cast<size_t>(q) * M + row) * H + d, out_q[q]);
+        }
+    } else if ((H & 3) == 0) {
         for (int d = tx * 4; d < H; d += 1024) {
             float out_q[Q][4];
             #pragma unroll
@@ -1493,7 +1525,7 @@ __device__ __forceinline__ void ink2_block_attn_res_fwd_row(
                 }
             }
             #pragma unroll
-            for (int q = 0; q < Q; ++q) st_v4<false>(out_ptr, (static_cast<size_t>(q) * M + row) * H + d, out_q[q]);
+            for (int q = 0; q < Q; ++q) st_v4<OUT_BF16>(out_ptr, (static_cast<size_t>(q) * M + row) * H + d, out_q[q]);
         }
     } else {
         for (int d = tx; d < H; d += 256) {
@@ -1506,12 +1538,12 @@ __device__ __forceinline__ void ink2_block_attn_res_fwd_row(
                 for (int q = 0; q < Q; ++q) out_q[q] += s_weight[q][r] * sv;
             }
             #pragma unroll
-            for (int q = 0; q < Q; ++q) st_s<false>(out_ptr, (static_cast<size_t>(q) * M + row) * H + d, out_q[q]);
+            for (int q = 0; q < Q; ++q) st_s<OUT_BF16>(out_ptr, (static_cast<size_t>(q) * M + row) * H + d, out_q[q]);
         }
     }
 }
 
-template <bool BLK_BF16, bool PART_BF16, bool Q_BF16, int Q>
+template <bool BLK_BF16, bool PART_BF16, bool Q_BF16, int Q, bool OUT_BF16 = false>
 __device__ __forceinline__ void ink2_block_attn_res_bwd_persistent(
     const void* dout_ptr, const void* blk_ptr, const void* part_ptr, const void* q_ptr,
     const void* dblk_ptr, const void* dpart_ptr, const void* dq_part_ptr, const void* smem_dq_ptr,
@@ -1530,13 +1562,34 @@ __device__ __forceinline__ void ink2_block_attn_res_bwd_persistent(
             #pragma unroll
             for (int q = 0; q < Q; ++q) { l_dot[q][r] = 0.0f; l_dout_s[q][r] = 0.0f; }
         }
-        if ((H & 3) == 0) {
+        const bool reg_cache = ((H & 3) == 0) && (H <= 3072) && (R <= 6);
+        float sv_c[3][6][4];
+        if (reg_cache) {
+            for (int d = tx * 4, it = 0; d < H; d += 1024, ++it) {
+                float qv[Q][4], dov[Q][4];
+                #pragma unroll
+                for (int q = 0; q < Q; ++q) {
+                    ld_v4<Q_BF16>(q_ptr, static_cast<size_t>(q) * H + d, qv[q]);
+                    ld_v4<OUT_BF16>(dout_ptr, (static_cast<size_t>(q) * M + row) * H + d, dov[q]);
+                }
+                for (int r = 0; r < R; ++r) {
+                    float* sv = sv_c[it][r];
+                    bar_load_v4<BLK_BF16, PART_BF16>(blk_ptr, part_ptr, row, r, d, K_blk, H, sv);
+                    l_ss[r] += sv[0] * sv[0] + sv[1] * sv[1] + sv[2] * sv[2] + sv[3] * sv[3];
+                    #pragma unroll
+                    for (int q = 0; q < Q; ++q) {
+                        l_dot[q][r] += qv[q][0] * sv[0] + qv[q][1] * sv[1] + qv[q][2] * sv[2] + qv[q][3] * sv[3];
+                        l_dout_s[q][r] += dov[q][0] * sv[0] + dov[q][1] * sv[1] + dov[q][2] * sv[2] + dov[q][3] * sv[3];
+                    }
+                }
+            }
+        } else if ((H & 3) == 0) {
             for (int d = tx * 4; d < H; d += 1024) {
                 float qv[Q][4], dov[Q][4];
                 #pragma unroll
                 for (int q = 0; q < Q; ++q) {
                     ld_v4<Q_BF16>(q_ptr, static_cast<size_t>(q) * H + d, qv[q]);
-                    ld_v4<false>(dout_ptr, (static_cast<size_t>(q) * M + row) * H + d, dov[q]);
+                    ld_v4<OUT_BF16>(dout_ptr, (static_cast<size_t>(q) * M + row) * H + d, dov[q]);
                 }
                 for (int r = 0; r < R; ++r) {
                     float sv[4];
@@ -1555,7 +1608,7 @@ __device__ __forceinline__ void ink2_block_attn_res_bwd_persistent(
                 #pragma unroll
                 for (int q = 0; q < Q; ++q) {
                     qv[q] = ld_s<Q_BF16>(q_ptr, static_cast<size_t>(q) * H + d);
-                    dov[q] = ld_s<false>(dout_ptr, (static_cast<size_t>(q) * M + row) * H + d);
+                    dov[q] = ld_s<OUT_BF16>(dout_ptr, (static_cast<size_t>(q) * M + row) * H + d);
                 }
                 for (int r = 0; r < R; ++r) {
                     float sv = bar_load_s<BLK_BF16, PART_BF16>(blk_ptr, part_ptr, row, r, d, K_blk, H);
@@ -1614,13 +1667,38 @@ __device__ __forceinline__ void ink2_block_attn_res_bwd_persistent(
             }
         }
         __syncthreads();
-        if ((H & 3) == 0) {
+        if (reg_cache) {
+            for (int d = tx * 4, it = 0; d < H; d += 1024, ++it) {
+                float qv[Q][4], dov[Q][4];
+                #pragma unroll
+                for (int q = 0; q < Q; ++q) {
+                    ld_v4<Q_BF16>(q_ptr, static_cast<size_t>(q) * H + d, qv[q]);
+                    ld_v4<OUT_BF16>(dout_ptr, (static_cast<size_t>(q) * M + row) * H + d, dov[q]);
+                }
+                for (int r = 0; r < R; ++r) {
+                    const float* sv = sv_c[it][r];
+                    float ds_v[4], rc = s_rinv[r], kc = s_dk_coeff[r];
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        float dk = 0.0f;
+                        #pragma unroll
+                        for (int q = 0; q < Q; ++q) {
+                            dk += s_p[q][r] * dov[q][k] + s_dscore_h[q][r] * qv[q][k];
+                            sdq[q * H + d + k] += s_w_q[q][r] * sv[k];
+                        }
+                        ds_v[k] = rc * dk + kc * sv[k];
+                    }
+                    if (r < K_blk) st_v4<BLK_BF16>(dblk_ptr, (static_cast<size_t>(row) * K_blk + r) * H + d, ds_v);
+                    else st_v4<PART_BF16>(dpart_ptr, static_cast<size_t>(row) * H + d, ds_v);
+                }
+            }
+        } else if ((H & 3) == 0) {
             for (int d = tx * 4; d < H; d += 1024) {
                 float qv[Q][4], dov[Q][4];
                 #pragma unroll
                 for (int q = 0; q < Q; ++q) {
                     ld_v4<Q_BF16>(q_ptr, static_cast<size_t>(q) * H + d, qv[q]);
-                    ld_v4<false>(dout_ptr, (static_cast<size_t>(q) * M + row) * H + d, dov[q]);
+                    ld_v4<OUT_BF16>(dout_ptr, (static_cast<size_t>(q) * M + row) * H + d, dov[q]);
                 }
                 for (int r = 0; r < R; ++r) {
                     float sv[4], ds_v[4], rc = s_rinv[r], kc = s_dk_coeff[r];
@@ -1645,7 +1723,7 @@ __device__ __forceinline__ void ink2_block_attn_res_bwd_persistent(
                 #pragma unroll
                 for (int q = 0; q < Q; ++q) {
                     qv[q] = ld_s<Q_BF16>(q_ptr, static_cast<size_t>(q) * H + d);
-                    dov[q] = ld_s<false>(dout_ptr, (static_cast<size_t>(q) * M + row) * H + d);
+                    dov[q] = ld_s<OUT_BF16>(dout_ptr, (static_cast<size_t>(q) * M + row) * H + d);
                 }
                 for (int r = 0; r < R; ++r) {
                     float sv = bar_load_s<BLK_BF16, PART_BF16>(blk_ptr, part_ptr, row, r, d, K_blk, H), dk = 0.0f;
@@ -1876,10 +1954,32 @@ def _tl_rms_norm_bwd(ctx, dy, _drstd):
 _tl_rms_norm_op.register_autograd(_tl_rms_norm_bwd, setup_context=_tl_rms_norm_setup)
 
 
+def _contig(x: torch.Tensor) -> torch.Tensor:
+    return x if x.is_contiguous() else x.contiguous()
+
+
+class _RmsNormFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, eps: float):
+        x2 = _contig(x).view(-1, x.shape[-1])
+        y, rstd = _tl_rms_norm_fwd_k(int(x2.shape[1]), float(eps))(x2)
+        ctx.save_for_backward(x, rstd)
+        return y.reshape_as(x)
+
+    @staticmethod
+    def backward(ctx, dy: torch.Tensor):
+        x, rstd = ctx.saved_tensors
+        d = int(x.shape[-1])
+        dx = _tl_rms_norm_bwd_k(d)(_contig(dy).view(-1, d), _contig(x).view(-1, d), rstd).reshape_as(x)
+        return dx, None
+
+
 def tl_rms_norm(x: torch.Tensor, *, eps: float = RMS_EPS_BF16) -> torch.Tensor:
     """Parameter-free RMSNorm matching BF16 epilogue normalization (`x * rsqrt(mean(x^2) + eps)`)."""
     d = int(x.shape[-1])
     if x.is_cuda and x.dtype == torch.bfloat16 and x.numel() > 0 and d % 8 == 0:
+        if not torch.compiler.is_compiling():
+            return _RmsNormFn.apply(x, float(eps))
         return _tl_rms_norm_op(x, float(eps))[0]
     xf = x.float()
     return (xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + float(eps))).to(x.dtype)
@@ -1954,9 +2054,36 @@ _tl_ink2_rms_norm_op = _make_weighted_rms_norm_op("archlab::weighted_rms_norm", 
 _tl_ink2_rms_norm_bf16_op = _make_weighted_rms_norm_op("archlab::weighted_rms_norm_bf16", 1)
 
 
+class _WeightedRmsNormFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, weight: torch.Tensor, eps: float, force_bf16: int):
+        d = int(x.shape[-1])
+        in_bf, w_bf = int(x.dtype == torch.bfloat16), int(weight.dtype == torch.bfloat16)
+        ctx.save_for_backward(x, weight)
+        ctx.cfg = (float(eps), int(force_bf16), in_bf, w_bf)
+        return _tl_ink2_rms_norm_fwd_k(d, float(eps), in_bf, w_bf, int(force_bf16))(
+            _contig(x).reshape(-1, d), _contig(weight).reshape(d)
+        ).reshape(*x.shape)
+
+    @staticmethod
+    def backward(ctx, dy: torch.Tensor):
+        x, weight = ctx.saved_tensors
+        eps, force_bf16, in_bf, w_bf = ctx.cfg
+        d = int(x.shape[-1])
+        x2 = _contig(x).reshape(-1, d)
+        m = int(x2.shape[0])
+        w = _contig(weight).reshape(d)
+        out_dt = torch.bfloat16 if (force_bf16 or (in_bf and w_bf)) else torch.float32
+        dy_c = _contig(dy if dy.dtype == out_dt else dy.to(out_dt)).reshape(m, d)
+        dx2, dw_part = _tl_ink2_rms_norm_bwd_k(d, eps, min(m, 2048), in_bf, w_bf, force_bf16)(dy_c, x2, w)
+        return dx2.reshape(*x.shape), dw_part.sum(0).to(weight.dtype), None, None
+
+
 def tl_weighted_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6, *, force_bf16: bool = False) -> torch.Tensor:
     """Weighted RMSNorm matching PyTorch/TileLang Inkling-2 & MoE numerics."""
     if x.is_cuda and x.dtype in (torch.bfloat16, torch.float32) and weight.dtype in (torch.bfloat16, torch.float32) and x.numel() > 0:
+        if not torch.compiler.is_compiling():
+            return _WeightedRmsNormFn.apply(x, weight, float(eps), int(force_bf16))
         op = _tl_ink2_rms_norm_bf16_op if force_bf16 else _tl_ink2_rms_norm_op
         return op(x, weight, float(eps))
     xf = x.float()
@@ -2704,9 +2831,24 @@ def _tl_sigmoid_mul_bwd(ctx, dy):
 _tl_sigmoid_mul_op.register_autograd(_tl_sigmoid_mul_bwd, setup_context=_tl_sigmoid_mul_setup)
 
 
+class _SigmoidMulFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, a: torch.Tensor, g: torch.Tensor):
+        ctx.save_for_backward(a, g)
+        return _tl_sigmoid_mul_fwd_k()(_contig(a).view(-1, 8), _contig(g).view(-1, 8)).reshape(a.shape)
+
+    @staticmethod
+    def backward(ctx, dy: torch.Tensor):
+        a, g = ctx.saved_tensors
+        da, dg = _tl_sigmoid_mul_bwd_k()(_contig(dy).view(-1, 8), _contig(a).view(-1, 8), _contig(g).view(-1, 8))
+        return da.reshape(a.shape), dg.reshape(g.shape)
+
+
 def tl_sigmoid_mul(a: torch.Tensor, g: torch.Tensor) -> torch.Tensor:
     """Compute `a * sigmoid(g)` via fused TileLang kernel."""
     if a.is_cuda and a.dtype == torch.bfloat16 and g.dtype == torch.bfloat16 and a.shape == g.shape and a.numel() > 0 and a.numel() % 8 == 0:
+        if not torch.compiler.is_compiling():
+            return _SigmoidMulFn.apply(a, g)
         return _tl_sigmoid_mul_op(a, g)
     return (a.float() * torch.sigmoid(g.float())).to(a.dtype)
 
@@ -2882,8 +3024,29 @@ def _tl_short_conv4_bwd(ctx, dy):
 _tl_short_conv4_op.register_autograd(_tl_short_conv4_bwd, setup_context=_tl_short_conv4_setup)
 
 
+class _ShortConv4Fn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, wt: torch.Tensor):
+        b, s, d = x.shape
+        ctx.save_for_backward(x, wt)
+        wt_f = wt if wt.dtype == torch.float32 else wt.float()
+        return _tl_short_conv4_fwd_k(int(b), int(s), int(d))(_contig(x), _contig(wt_f))
+
+    @staticmethod
+    def backward(ctx, dy: torch.Tensor):
+        x, wt = ctx.saved_tensors
+        b, s, d = x.shape
+        dx = torch.empty_like(x)
+        dwt = torch.zeros_like(wt, dtype=torch.float32)
+        wt_f = wt if wt.dtype == torch.float32 else wt.float()
+        _tl_short_conv4_bwd_k(int(b), int(s), int(d))(_contig(dy), _contig(x), _contig(wt_f), dx, dwt)
+        return dx, (dwt if wt.dtype == torch.float32 else dwt.to(wt.dtype))
+
+
 def tl_short_conv4(x: torch.Tensor, wt: torch.Tensor) -> torch.Tensor:
     """Causal depthwise short-conv4 `(conv4(x, wt) + x) / sqrt(5)`."""
+    if (not torch.compiler.is_compiling()) and x.is_cuda and x.dtype == torch.bfloat16 and (x.shape[-1] % 8 == 0) and x.shape[1] > 0:
+        return _ShortConv4Fn.apply(x, wt)
     return _tl_short_conv4_op(x, wt)
 
 
@@ -2968,8 +3131,38 @@ def _tl_dyn_short_conv4_bwd(ctx, dy):
 _tl_dyn_short_conv4_op.register_autograd(_tl_dyn_short_conv4_bwd, setup_context=_tl_dyn_short_conv4_setup)
 
 
+class _DynShortConv4Fn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, wd: torch.Tensor, ws: torch.Tensor):
+        b, s, c = x.shape
+        h = int(wd.shape[2])
+        ctx.save_for_backward(x, wd, ws)
+        wd_f = wd if wd.dtype == torch.float32 else wd.float()
+        ws_f = ws if ws.dtype == torch.float32 else ws.float()
+        return _tl_dyn_short_conv4_fwd_k(int(b), int(s), h)(
+            _contig(x).view(b, s, h, 128), _contig(wd_f), _contig(ws_f)
+        ).reshape(b, s, c)
+
+    @staticmethod
+    def backward(ctx, dy: torch.Tensor):
+        x, wd, ws = ctx.saved_tensors
+        b, s, c = x.shape
+        h = int(wd.shape[2])
+        dx = torch.empty((b, s, h, 128), device=x.device, dtype=torch.bfloat16)
+        dwd = torch.empty_like(wd, dtype=torch.float32)
+        dws = torch.zeros_like(ws, dtype=torch.float32)
+        wd_f = wd if wd.dtype == torch.float32 else wd.float()
+        ws_f = ws if ws.dtype == torch.float32 else ws.float()
+        _tl_dyn_short_conv4_bwd_k(int(b), int(s), h)(
+            _contig(dy).view(b, s, h, 128), _contig(x).view(b, s, h, 128), _contig(wd_f), _contig(ws_f), dx, dwd, dws
+        )
+        return dx.reshape(b, s, c), (dwd if wd.dtype == torch.float32 else dwd.to(wd.dtype)), (dws if ws.dtype == torch.float32 else dws.to(ws.dtype))
+
+
 def tl_dyn_short_conv4(x: torch.Tensor, wd: torch.Tensor, ws: torch.Tensor) -> torch.Tensor:
     """Data-dependent + static causal depthwise short-conv4."""
+    if (not torch.compiler.is_compiling()) and x.is_cuda and x.dtype == torch.bfloat16 and (x.shape[-1] == int(wd.shape[2]) * 128) and x.shape[1] > 0:
+        return _DynShortConv4Fn.apply(x, wd, ws)
     return _tl_dyn_short_conv4_op(x, wd, ws)
 
 
@@ -3058,8 +3251,33 @@ def _tl_l2_clip_bwd(ctx, dy):
 _tl_l2_clip_op.register_autograd(_tl_l2_clip_bwd, setup_context=_tl_l2_clip_setup)
 
 
+class _L2ClipFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, threshold: float):
+        d, h = int(x.shape[-1]), int(x.shape[-2])
+        ctx.threshold = float(threshold)
+        ctx.save_for_backward(x)
+        xc = _contig(x).reshape(x.numel() // d, d)
+        dummy_s = _dummy_tensor(x.device, torch.float32, (h, d))
+        return _tl_ink2_l2_clip_fwd_k(h, d, float(threshold), 0, int(x.dtype == torch.bfloat16), 0)(xc, dummy_s).reshape(*x.shape)
+
+    @staticmethod
+    def backward(ctx, dy: torch.Tensor):
+        (x,) = ctx.saved_tensors
+        d, h = int(x.shape[-1]), int(x.shape[-2])
+        m = x.numel() // (h * d)
+        xc = _contig(x).reshape(m, h, d)
+        dyc = _contig(dy if dy.dtype == x.dtype else dy.to(x.dtype)).reshape(m, h, d)
+        dummy_s = _dummy_tensor(x.device, torch.float32, (h, d))
+        grid_m = min(max(1, (m * h + 7) // 8), 2048)
+        dx, _ = _tl_ink2_l2_clip_bwd_k(h, d, ctx.threshold, grid_m, 0, int(x.dtype == torch.bfloat16), 0)(dyc, xc, dummy_s)
+        return dx.reshape(*x.shape), None
+
+
 def tl_l2_clip(x: torch.Tensor, threshold: float = 8.0) -> torch.Tensor:
     """Head-wise smooth/hard L2 norm clip along the last dimension (`D` in `{16, 128}`)."""
+    if (not torch.compiler.is_compiling()) and x.is_cuda and x.dtype in (torch.bfloat16, torch.float32) and int(x.shape[-1]) in (16, 128) and x.numel() > 0:
+        return _L2ClipFn.apply(x, float(threshold))
     return _tl_l2_clip_op(x, float(threshold))
 
 
@@ -3104,38 +3322,64 @@ def _tl_scaled_l2_clip_bwd(ctx, dy):
 _tl_scaled_l2_clip_op.register_autograd(_tl_scaled_l2_clip_bwd, setup_context=_tl_scaled_l2_clip_setup)
 
 
+class _ScaledL2ClipFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, scale: torch.Tensor, threshold: float):
+        d, h = int(x.shape[-1]), int(x.shape[-2])
+        ctx.threshold = float(threshold)
+        ctx.save_for_backward(x, scale)
+        xc, sc = _contig(x).reshape(x.numel() // d, d), _contig(scale).reshape(h, d)
+        return _tl_ink2_l2_clip_fwd_k(h, d, float(threshold), 1, int(x.dtype == torch.bfloat16), int(sc.dtype == torch.bfloat16))(xc, sc).reshape(*x.shape)
+
+    @staticmethod
+    def backward(ctx, dy: torch.Tensor):
+        x, scale = ctx.saved_tensors
+        d, h = int(x.shape[-1]), int(x.shape[-2])
+        m = x.numel() // (h * d)
+        xc = _contig(x).reshape(m, h, d)
+        sc = _contig(scale).reshape(h, d)
+        dyc = _contig(dy if dy.dtype == x.dtype else dy.to(x.dtype)).reshape(m, h, d)
+        grid_m = min(max(1, (m + 31) // 32), max(32, 1024 // max(1, h)))
+        dx, ds_part = _tl_ink2_l2_clip_bwd_k(h, d, ctx.threshold, grid_m, 1, int(x.dtype == torch.bfloat16), int(sc.dtype == torch.bfloat16))(dyc, xc, sc)
+        return dx.reshape(*x.shape), ds_part.sum(0).to(scale.dtype).reshape(*scale.shape), None
+
+
 def tl_scaled_l2_clip(x: torch.Tensor, scale: torch.Tensor, threshold: float = 8.0) -> torch.Tensor:
     """Scaled head-wise L2 norm clip (`z = x * scale; clip(z, threshold)`)."""
+    if (not torch.compiler.is_compiling()) and x.is_cuda and x.dtype in (torch.bfloat16, torch.float32) and scale.dtype in (torch.bfloat16, torch.float32) and int(x.shape[-1]) in (16, 128) and x.numel() > 0:
+        return _ScaledL2ClipFn.apply(x, scale, float(threshold))
     return _tl_scaled_l2_clip_op(x, scale, float(threshold))
 
 
 @tilelang.jit(out_idx=[3], pass_configs=_FAST_MATH)
-def _tl_ink2_block_attn_res_fwd_k(H: int, Q: int, blk_bf16: int, part_bf16: int, q_bf16: int):
+def _tl_ink2_block_attn_res_fwd_k(H: int, Q: int, blk_bf16: int, part_bf16: int, q_bf16: int, out_bf16: int = 0):
     m, k_blk = T.dynamic("M"), T.dynamic("K_blk")
     blk_t, part_t, q_t = ("bfloat16" if blk_bf16 else "float32"), ("bfloat16" if part_bf16 else "float32"), ("bfloat16" if q_bf16 else "float32")
-    bb, pb, qb = ("true" if blk_bf16 else "false"), ("true" if part_bf16 else "false"), ("true" if q_bf16 else "false")
+    out_t = "bfloat16" if out_bf16 else "float32"
+    bb, pb, qb, ob = ("true" if blk_bf16 else "false"), ("true" if part_bf16 else "false"), ("true" if q_bf16 else "false"), ("true" if out_bf16 else "false")
 
     @T.prim_func
-    def main(Blk: T.Tensor([m, k_blk, H], blk_t), Part: T.Tensor([m, H], part_t), Qmat: T.Tensor([Q, H], q_t), Out: T.Tensor([Q, m, H], T.float32), eps: T.float32):
+    def main(Blk: T.Tensor([m, k_blk, H], blk_t), Part: T.Tensor([m, H], part_t), Qmat: T.Tensor([Q, H], q_t), Out: T.Tensor([Q, m, H], out_t), eps: T.float32):
         with T.Kernel(m, threads=256):
             T.import_source(ARCHLAB_INK2_OPS_CUDA)
-            T.call_extern("void", f"archlab_ink2::ink2_block_attn_res_fwd_row<{bb}, {pb}, {qb}, {Q}>", Blk.data, Part.data, Qmat.data, Out.data, m, k_blk, H, eps)
+            T.call_extern("void", f"archlab_ink2::ink2_block_attn_res_fwd_row<{bb}, {pb}, {qb}, {Q}, {ob}>", Blk.data, Part.data, Qmat.data, Out.data, m, k_blk, H, eps)
 
     return main
 
 
 @tilelang.jit(out_idx=[4, 5, 6], pass_configs=_FAST_MATH)
-def _tl_ink2_block_attn_res_bwd_k(H: int, Q: int, grid_n: int, blk_bf16: int, part_bf16: int, q_bf16: int):
+def _tl_ink2_block_attn_res_bwd_k(H: int, Q: int, grid_n: int, blk_bf16: int, part_bf16: int, q_bf16: int, out_bf16: int = 0):
     m, k_blk = T.dynamic("M"), T.dynamic("K_blk")
     blk_t, part_t, q_t = ("bfloat16" if blk_bf16 else "float32"), ("bfloat16" if part_bf16 else "float32"), ("bfloat16" if q_bf16 else "float32")
-    bb, pb, qb = ("true" if blk_bf16 else "false"), ("true" if part_bf16 else "false"), ("true" if q_bf16 else "false")
+    out_t = "bfloat16" if out_bf16 else "float32"
+    bb, pb, qb, ob = ("true" if blk_bf16 else "false"), ("true" if part_bf16 else "false"), ("true" if q_bf16 else "false"), ("true" if out_bf16 else "false")
 
     @T.prim_func
-    def main(DOut: T.Tensor([Q, m, H], T.float32), Blk: T.Tensor([m, k_blk, H], blk_t), Part: T.Tensor([m, H], part_t), Qmat: T.Tensor([Q, H], q_t), DBlk: T.Tensor([m, k_blk, H], blk_t), DPart: T.Tensor([m, H], part_t), DQ_part: T.Tensor([grid_n, Q, H], T.float32), eps: T.float32):
+    def main(DOut: T.Tensor([Q, m, H], out_t), Blk: T.Tensor([m, k_blk, H], blk_t), Part: T.Tensor([m, H], part_t), Qmat: T.Tensor([Q, H], q_t), DBlk: T.Tensor([m, k_blk, H], blk_t), DPart: T.Tensor([m, H], part_t), DQ_part: T.Tensor([grid_n, Q, H], T.float32), eps: T.float32):
         with T.Kernel(grid_n, threads=256):
             T.import_source(ARCHLAB_INK2_OPS_CUDA)
             smem_dq = T.alloc_shared([Q, H], "float32")
-            T.call_extern("void", f"archlab_ink2::ink2_block_attn_res_bwd_persistent<{bb}, {pb}, {qb}, {Q}>", DOut.data, Blk.data, Part.data, Qmat.data, DBlk.data, DPart.data, DQ_part.data, smem_dq.data, m, k_blk, H, eps, grid_n)
+            T.call_extern("void", f"archlab_ink2::ink2_block_attn_res_bwd_persistent<{bb}, {pb}, {qb}, {Q}, {ob}>", DOut.data, Blk.data, Part.data, Qmat.data, DBlk.data, DPart.data, DQ_part.data, smem_dq.data, m, k_blk, H, eps, grid_n)
 
     return main
 
@@ -3192,21 +3436,88 @@ def _tl_block_attn_res_bwd(ctx, dout):
 _tl_block_attn_res_op.register_autograd(_tl_block_attn_res_bwd, setup_context=_tl_block_attn_res_setup)
 
 
+@torch.library.custom_op("archlab::tl_block_attn_res_multi_bf16", mutates_args=())
+def _tl_block_attn_res_bf16_op(block_states: torch.Tensor, partial_block_states: torch.Tensor, query: torch.Tensor, eps: float) -> torch.Tensor:
+    h_dim, k_blk = int(partial_block_states.shape[-1]), int(block_states.shape[-2])
+    if (not partial_block_states.is_cuda) or k_blk + 1 > 24 or partial_block_states.numel() == 0 or block_states.dtype not in (torch.bfloat16, torch.float32) or partial_block_states.dtype not in (torch.bfloat16, torch.float32) or query.dtype not in (torch.bfloat16, torch.float32):
+        return _block_attn_res_ref(block_states, partial_block_states, query, eps).to(torch.bfloat16)
+    m = partial_block_states.numel() // h_dim
+    q_cnt = 1 if query.ndim == 1 else int(query.shape[0])
+    blk, part, qm = block_states.contiguous().reshape(m, k_blk, h_dim), partial_block_states.contiguous().reshape(m, h_dim), query.contiguous().reshape(q_cnt, h_dim)
+    out = _tl_ink2_block_attn_res_fwd_k(h_dim, q_cnt, int(blk.dtype == torch.bfloat16), int(part.dtype == torch.bfloat16), int(qm.dtype == torch.bfloat16), out_bf16=1)(blk, part, qm, float(eps))
+    return out.reshape(q_cnt, *partial_block_states.shape)
+
+
+@_tl_block_attn_res_bf16_op.register_fake
+def _tl_block_attn_res_bf16_fake(block_states, partial_block_states, query, eps):
+    q_cnt = 1 if query.ndim == 1 else int(query.shape[0])
+    return torch.empty((q_cnt, *partial_block_states.shape), device=partial_block_states.device, dtype=torch.bfloat16)
+
+
+def _tl_block_attn_res_bf16_bwd(ctx, dout):
+    block_states, partial_block_states, query = ctx.saved_tensors
+    h_dim, k_blk = int(partial_block_states.shape[-1]), int(block_states.shape[-2])
+    if (not partial_block_states.is_cuda) or k_blk + 1 > 24 or partial_block_states.numel() == 0 or block_states.dtype not in (torch.bfloat16, torch.float32) or partial_block_states.dtype not in (torch.bfloat16, torch.float32) or query.dtype not in (torch.bfloat16, torch.float32):
+        with torch.enable_grad():
+            br, pr, qr = block_states.detach().float().requires_grad_(True), partial_block_states.detach().float().requires_grad_(True), query.detach().float().requires_grad_(True)
+            db, dp, dq = torch.autograd.grad(_block_attn_res_ref(br, pr, qr, ctx.eps), (br, pr, qr), dout.float())
+        return db.to(block_states.dtype), dp.to(partial_block_states.dtype), dq.to(query.dtype), None
+    m = partial_block_states.numel() // h_dim
+    q_cnt = 1 if query.ndim == 1 else int(query.shape[0])
+    blk, part, qm = block_states.contiguous().reshape(m, k_blk, h_dim), partial_block_states.contiguous().reshape(m, h_dim), query.contiguous().reshape(q_cnt, h_dim)
+    doutc = dout.contiguous().to(torch.bfloat16).reshape(q_cnt, m, h_dim)
+    grid_n = min(m, 2048)
+    dblk, dpart, dq_part = _tl_ink2_block_attn_res_bwd_k(h_dim, q_cnt, grid_n, int(blk.dtype == torch.bfloat16), int(part.dtype == torch.bfloat16), int(qm.dtype == torch.bfloat16), out_bf16=1)(doutc, blk, part, qm, float(ctx.eps))
+    return dblk.reshape(*block_states.shape), dpart.reshape(*partial_block_states.shape), dq_part.sum(0).to(query.dtype).reshape(*query.shape), None
+
+
+_tl_block_attn_res_bf16_op.register_autograd(_tl_block_attn_res_bf16_bwd, setup_context=_tl_block_attn_res_setup)
+
+
 def tl_block_attn_res(block_states: torch.Tensor, partial_block_states: torch.Tensor, query: torch.Tensor, *, eps: float = RMS_EPS_BF16) -> torch.Tensor:
     """Single-query (`(*, H)` FP32) or multi-query (`(Q, *, H)` FP32) block attention residual reduction."""
     out = _tl_block_attn_res_op(block_states, partial_block_states, query, float(eps))
     return out.squeeze(0) if query.ndim == 1 else out
 
 
+class _BlockAttnResFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, block_states: torch.Tensor, partial_block_states: torch.Tensor, query: torch.Tensor, eps: float, out_bf16: int):
+        h_dim, k_blk = int(partial_block_states.shape[-1]), int(block_states.shape[-2])
+        m = partial_block_states.numel() // h_dim
+        q_cnt = 1 if query.ndim == 1 else int(query.shape[0])
+        blk, part, qm = _contig(block_states).reshape(m, k_blk, h_dim), _contig(partial_block_states).reshape(m, h_dim), _contig(query).reshape(q_cnt, h_dim)
+        b_bf, p_bf, q_bf = int(blk.dtype == torch.bfloat16), int(part.dtype == torch.bfloat16), int(qm.dtype == torch.bfloat16)
+        ctx.save_for_backward(block_states, partial_block_states, query)
+        ctx.cfg = (float(eps), int(out_bf16), b_bf, p_bf, q_bf)
+        out = _tl_ink2_block_attn_res_fwd_k(h_dim, q_cnt, b_bf, p_bf, q_bf, out_bf16=int(out_bf16))(blk, part, qm, float(eps))
+        return out.reshape(q_cnt, *partial_block_states.shape)
+
+    @staticmethod
+    def backward(ctx, dout: torch.Tensor):
+        block_states, partial_block_states, query = ctx.saved_tensors
+        eps, out_bf16, b_bf, p_bf, q_bf = ctx.cfg
+        h_dim, k_blk = int(partial_block_states.shape[-1]), int(block_states.shape[-2])
+        m = partial_block_states.numel() // h_dim
+        q_cnt = 1 if query.ndim == 1 else int(query.shape[0])
+        blk, part, qm = _contig(block_states).reshape(m, k_blk, h_dim), _contig(partial_block_states).reshape(m, h_dim), _contig(query).reshape(q_cnt, h_dim)
+        out_dt = torch.bfloat16 if out_bf16 else torch.float32
+        doutc = _contig(dout if dout.dtype == out_dt else dout.to(out_dt)).reshape(q_cnt, m, h_dim)
+        grid_n = min(m, 2048)
+        dblk, dpart, dq_part = _tl_ink2_block_attn_res_bwd_k(h_dim, q_cnt, grid_n, b_bf, p_bf, q_bf, out_bf16=out_bf16)(doutc, blk, part, qm, eps)
+        return dblk.reshape(*block_states.shape), dpart.reshape(*partial_block_states.shape), dq_part.sum(0).to(query.dtype).reshape(*query.shape), None, None
+
+
 class BlockAttentionResidual(nn.Module):
     """Depthwise RMSNorm-softmax block residual aggregation (gated for continual Limite, ungated for Inkling-2)."""
 
-    def __init__(self, hidden_size: int, *, eps: float = RMS_EPS_BF16, gated: bool = True, num_queries: int = 1):
+    def __init__(self, hidden_size: int, *, eps: float = RMS_EPS_BF16, gated: bool = True, num_queries: int = 1, out_bf16: bool = False):
         super().__init__()
         self.hidden_size = int(hidden_size)
         self.num_queries = int(num_queries)
         self.eps = float(eps)
         self.gated = bool(gated)
+        self.out_bf16 = bool(out_bf16)
         shape = (self.hidden_size,) if self.num_queries == 1 else (self.num_queries, self.hidden_size)
         self.query = nn.Parameter(torch.zeros(shape, dtype=torch.float32))
         if self.gated:
@@ -3218,7 +3529,21 @@ class BlockAttentionResidual(nn.Module):
         partial_block_states: torch.Tensor,
     ):
         blocks = torch.stack(block_states, dim=-2) if isinstance(block_states, (list, tuple)) else block_states
-        out = _tl_block_attn_res_op(blocks, partial_block_states, self.query, self.eps)
+        use_bf16 = self.out_bf16 and not self.gated and partial_block_states.dtype == torch.bfloat16
+        if (
+            (not torch.compiler.is_compiling())
+            and partial_block_states.is_cuda
+            and blocks.shape[-2] + 1 <= 24
+            and partial_block_states.numel() > 0
+            and blocks.dtype in (torch.bfloat16, torch.float32)
+            and partial_block_states.dtype in (torch.bfloat16, torch.float32)
+            and self.query.dtype in (torch.bfloat16, torch.float32)
+        ):
+            out = _BlockAttnResFn.apply(blocks, partial_block_states, self.query, self.eps, int(use_bf16))
+        elif use_bf16:
+            out = _tl_block_attn_res_bf16_op(blocks, partial_block_states, self.query, self.eps)
+        else:
+            out = _tl_block_attn_res_op(blocks, partial_block_states, self.query, self.eps)
         if self.gated:
             gate = torch.tanh(self.mix_gate.float())
             mixed = partial_block_states.float() + gate * out[0]
@@ -3286,8 +3611,39 @@ def _tl_rank64_gate_blend_bwd(ctx, dy):
 _tl_rank64_gate_blend_op.register_autograd(_tl_rank64_gate_blend_bwd, setup_context=_tl_rank64_gate_blend_setup)
 
 
+class _Rank64GateBlendFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, m_state: torch.Tensor, fg: torch.Tensor):
+        h = int(x.shape[-1])
+        rows = x.numel() // h
+        ctx.save_for_backward(x, m_state, fg)
+        return _tl_rank64_gate_blend_fwd_k(h)(
+            _contig(x).reshape(rows, h), _contig(m_state).reshape(rows, h), _contig(fg).reshape(rows, 2 * h)
+        ).reshape(*x.shape)
+
+    @staticmethod
+    def backward(ctx, dy: torch.Tensor):
+        x, m_state, fg = ctx.saved_tensors
+        h = int(x.shape[-1])
+        rows = x.numel() // h
+        dx, dm, dfg = _tl_rank64_gate_blend_bwd_k(h)(
+            _contig(dy).reshape(rows, h), _contig(x).reshape(rows, h), _contig(m_state).reshape(rows, h), _contig(fg).reshape(rows, 2 * h)
+        )
+        return dx.reshape(*x.shape), dm.reshape(*m_state.shape), dfg.reshape(*fg.shape)
+
+
 def tl_rank64_gate_blend(x: torch.Tensor, m_state: torch.Tensor, fg: torch.Tensor) -> torch.Tensor:
     """Fused `(1 - tanh(f)) * x + tanh(g) * m` storing BF16 inputs rather than FP32 intermediates."""
+    if (
+        (not torch.compiler.is_compiling())
+        and x.is_cuda
+        and x.dtype == torch.bfloat16
+        and m_state.dtype == torch.bfloat16
+        and fg.dtype == torch.bfloat16
+        and int(x.shape[-1]) % 8 == 0
+        and x.numel() > 0
+    ):
+        return _Rank64GateBlendFn.apply(x, m_state, fg)
     return _tl_rank64_gate_blend_op(x, m_state, fg)
 
 
