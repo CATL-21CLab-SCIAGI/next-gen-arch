@@ -13,11 +13,14 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 import torch.nn.functional as F
 from PIL import Image
+from verl.trainer.ppo.core_algos import compute_policy_loss_cispo
+from verl.workers.config import ActorConfig
 
 from archlab.architectures.inkling2 import (
     NativeInkling2Config,
     NativeInkling2ForConditionalGeneration,
 )
+from archlab.architectures.inkling2_decode import DecodeScheduleConfig, Inkling2DecodeEngine
 from archlab.architectures.inkling2_vision import (
     NativeInkling2VisionConfig,
     init_inkling2_vision_weights,
@@ -53,9 +56,6 @@ from archlab.training.inkling_posttrain import (
     sync_dp_gradients_to_owners,
     zero_moe_router_gamma,
 )
-from archlab.architectures.inkling2_decode import DecodeScheduleConfig, Inkling2DecodeEngine
-from verl.trainer.ppo.core_algos import compute_policy_loss_cispo
-from verl.workers.config import ActorConfig
 
 
 def _tiny_model(*, gradient_checkpointing: bool = False, seed: int = 21) -> NativeInkling2ForConditionalGeneration:

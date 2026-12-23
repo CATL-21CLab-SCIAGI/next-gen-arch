@@ -18,8 +18,9 @@ import io
 import json
 import os
 import sys
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 WORKPLACE_TOOLKITS = ["email", "calendar", "analytics", "project_management", "customer_relationship_manager"]
 WORKPLACE_MAX_STEPS = 6  # upstream configs/workplace_assistant.yaml: simple_agent.max_steps

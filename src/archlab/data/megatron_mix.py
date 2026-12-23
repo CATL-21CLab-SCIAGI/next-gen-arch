@@ -3,15 +3,15 @@
 from __future__ import annotations
 
 import bisect
-from concurrent.futures import ThreadPoolExecutor
 import glob
 import hashlib
 import json
 import queue
 import threading
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
 
 import numpy as np
 import torch
@@ -496,7 +496,7 @@ class AsyncTextStepPrefetcher:
                 break
             except queue.Empty:
                 if self._stop.is_set() and self._exc is None:
-                    raise RuntimeError("Text prefetcher stopped before delivering step")
+                    raise RuntimeError("Text prefetcher stopped before delivering step") from None
         if got_step is _TEXT_ERR_SENTINEL or self._exc is not None:
             raise RuntimeError("Text prefetcher worker failed") from self._exc
         if int(got_step) != int(step):

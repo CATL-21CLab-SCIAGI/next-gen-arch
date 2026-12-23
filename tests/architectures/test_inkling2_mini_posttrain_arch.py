@@ -151,7 +151,7 @@ def test_grad_checkpoint_cached_vision_and_slot_mismatch() -> None:
     loss_ref.backward()
     loss_ckpt.backward()
 
-    for (n1, p1), (n2, p2) in zip(m_ref.named_parameters(), m_ckpt.named_parameters()):
+    for (n1, p1), (n2, p2) in zip(m_ref.named_parameters(), m_ckpt.named_parameters(), strict=True):
         assert n1 == n2
         if p1.grad is None:
             assert p2.grad is None

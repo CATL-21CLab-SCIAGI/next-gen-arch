@@ -4,7 +4,6 @@ import pytest
 
 from archlab.data.inkling_navigation_credit import shortest_prefix_credit
 
-
 BOARD = json.dumps({"board": ["....", "...."], "start": [0, 0], "goal": [0, 3]})
 
 

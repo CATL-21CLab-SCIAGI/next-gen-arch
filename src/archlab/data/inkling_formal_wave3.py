@@ -9,8 +9,6 @@ import os
 import random
 import re
 import shutil
-import string
-import sys
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -176,7 +174,7 @@ def _make_tasks_for_case(case: dict[str, Any], source_meta: dict[str, Any], anch
     out.append(_entry(key, "premise", p_prompt, _spec("premise", pr["statement"], p_actions), p_ref))
 
     # 3. repair (up to 2 for eval, up to 3 for train_new)
-    for r_i, moment in enumerate(rep_idxs):
+    for _r_i, moment in enumerate(rep_idxs):
         key = f"w3-{fam}-repair-{moment}"
         choices = [steps[moment], *wrong_steps[moment]]
         opts = menu(choices, key)
@@ -719,7 +717,7 @@ def build_dataset(
     receipts: list[dict[str, Any]] = []
     failures: list[str] = []
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        for task, rcpt, err in pool.map(lambda t: _certify_task(t, lean_bin, lean_path), tasks):
+        for _task, rcpt, err in pool.map(lambda t: _certify_task(t, lean_bin, lean_path), tasks):
             if err is not None:
                 failures.append(err)
             else:

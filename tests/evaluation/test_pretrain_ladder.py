@@ -10,11 +10,15 @@ import torch
 import torch.nn as nn
 from PIL import Image
 
-from archlab.architectures.inkling2 import NativeInkling2Config, NativeInkling2ForConditionalGeneration
-from archlab.architectures.inkling2_vision import NativeInkling2VisionConfig, init_inkling2_vision_weights
+from archlab.architectures.inkling2 import (
+    NativeInkling2Config,
+    NativeInkling2ForConditionalGeneration,
+)
+from archlab.architectures.inkling2_vision import (
+    NativeInkling2VisionConfig,
+    init_inkling2_vision_weights,
+)
 from archlab.evaluation.pretrain_ladder import (
-    EOS_ID,
-    IMAGE_PAD_ID,
     _eval_multimodal_mc4,
     _extract_gsm8k_number,
     eval_text_mc,

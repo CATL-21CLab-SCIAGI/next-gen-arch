@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import ast
 import hashlib
 import json
 import math
@@ -14,9 +13,10 @@ import sys
 import tempfile
 import threading
 from collections import Counter
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any
 
 from archlab.evaluation.lean_reward import STANDARD_AXIOMS, _selection, verify_action
 from archlab.evaluation.math_reward import math_reward, verify_math_answer
@@ -714,7 +714,7 @@ def verify_function_call(
         return VerificationResult(0.0, False, "tool_name_mismatch", {"pred": pred_names, "exp": exp_names})
     matched_args = 0
     total_args = 0
-    for (_, p_args), (_, e_args) in zip(norm_pred, norm_exp):
+    for (_, p_args), (_, e_args) in zip(norm_pred, norm_exp, strict=True):
         if isinstance(e_args, dict) and isinstance(p_args, dict):
             for ek, ev in e_args.items():
                 total_args += 1
@@ -768,7 +768,7 @@ def verify_ifeval_light(
 
     passed_count = 0
     per_inst: list[bool] = []
-    for inst_id, kw in zip(instruction_id_list, kwargs_list):
+    for inst_id, kw in zip(instruction_id_list, kwargs_list, strict=True):
         kw = kw or {}
         ok = True
         if inst_id == "length_constraints:number_words":

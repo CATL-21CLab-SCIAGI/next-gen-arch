@@ -10,7 +10,6 @@ import torch.distributed as dist
 
 from archlab.architectures.components import SparseMoeBlock
 
-
 FORMAT = "archlab-expert-placement-v1"
 SHARD_FORMAT = "archlab-native-rank-shard-v2"
 

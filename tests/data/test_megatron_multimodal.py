@@ -296,7 +296,8 @@ def test_async_text_step_prefetcher_parity_and_error(tmp_path: Path) -> None:
     ds = MegatronMixWindows(spec, "train", sequence=16, seed=17)
     acc, mbs, world, rank = 4, 2, 2, 1
     begin_step, end_step, stage2_step = 2, 6, 4
-    mm_fn = lambda step, _st: {1} if step % 2 == 0 else {0, 3}
+    def mm_fn(step, _st):
+        return {1} if step % 2 == 0 else {0, 3}
     pref = AsyncTextStepPrefetcher(
         ds, begin_step, end_step, acc, mbs, world, rank, stage2_step, mm_fn,
         device=torch.device("cpu"), prefetch_steps=2, num_workers=2,

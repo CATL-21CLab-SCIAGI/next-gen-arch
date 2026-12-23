@@ -350,7 +350,7 @@ class AsyncMultimodalPrefetcher:
                 break
             except queue.Empty:
                 if self._stop.is_set() and self._exc is None:
-                    raise RuntimeError("Multimodal prefetcher stopped before delivering batch")
+                    raise RuntimeError("Multimodal prefetcher stopped before delivering batch") from None
         if item is _ERR_SENTINEL or self._exc is not None:
             raise RuntimeError("Multimodal prefetcher worker failed") from self._exc
         (x_t, y_t, m_t, px_bf16, grid_thw) = item

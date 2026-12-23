@@ -8,13 +8,13 @@ import json
 import math
 import os
 import random
-import re
 import time
 from collections import defaultdict
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 import datasets as hfds
 import numpy as np

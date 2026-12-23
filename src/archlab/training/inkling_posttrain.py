@@ -13,9 +13,10 @@ import sys
 import tempfile
 import time
 from collections import defaultdict
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any
 
 import torch
 import torch.distributed as dist
@@ -27,7 +28,6 @@ from archlab.architectures.inkling2 import (
     NativeInkling2Config,
     NativeInkling2ForConditionalGeneration,
     export_inkling2_mm_safetensors,
-    inkling2_mm_model_flops,
     inkling2_model_flops,
     load_inkling2_checkpoint,
 )
@@ -1928,9 +1928,6 @@ def run_cispo_mode(args: argparse.Namespace) -> None:
         global_batch_info={},
     )
 
-    sched = DecodeScheduleConfig(max_seq_len=args.max_seq_len)
-    prompts_per_wave = max(1, args.rollout_batch_size // max(1, args.group_size))
-
     per_rank_prompts = max(1, args.prompts_per_update // max(1, world))
     updates_per_wave = max(1, args.rollout_batch_size // max(1, per_rank_prompts * args.group_size))
     rng = random.Random(args.seed)
@@ -1949,7 +1946,6 @@ def run_cispo_mode(args: argparse.Namespace) -> None:
             next_save_rem = args.save_every - (upd_base % args.save_every)
             cur_wave_updates = min(cur_wave_updates, next_save_rem)
 
-        t_wave = time.time()
         sub_prompts: list[list[dict[str, Any]]] = []
         for sub_u in range(cur_wave_updates):
             batch_prompts: list[dict[str, Any]] = []
@@ -2445,6 +2441,7 @@ def run_qualify_mode(args: argparse.Namespace) -> None:
         if args.hf_wheel_dir and Path(args.hf_wheel_dir).is_dir():
             import subprocess
             import tempfile
+
             from PIL import ImageDraw
 
             img = Image.new("RGBA", (160, 120), (240, 245, 250, 200))
@@ -2567,7 +2564,7 @@ torch.save(out, {str(tmp_path / "hf_logits.pt")!r})
                 rf = model.forward_hidden(torch.tensor([seq_full], dtype=torch.long, device=device))
                 rl = model.lm_head(rf[:, len(ref_seqs[s]) - 1 :, : cfg.hidden_size])[..., : cfg.unpadded_vocab_size]
                 ref_greedy = torch.argmax(rl[0], dim=-1).tolist()
-                for a, b in zip(gen_toks_b[s], ref_greedy):
+                for a, b in zip(gen_toks_b[s], ref_greedy, strict=True):
                     total_pos += 1
                     if a == b:
                         matches += 1

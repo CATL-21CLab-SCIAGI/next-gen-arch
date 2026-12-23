@@ -362,7 +362,7 @@ def _eval_multimodal_mc4(
         pos_mask = torch.zeros((n_seq, max_L - 1), device=device, dtype=torch.bool)
         vis_mask = torch.zeros((n_seq, max_L), device=device, dtype=torch.bool)
 
-        for si, (full, (ii, fp, vn, p_len, L)) in enumerate(zip(seqs, vis_map, strict=True)):
+        for si, (full, (_ii, fp, vn, p_len, L)) in enumerate(zip(seqs, vis_map, strict=True)):
             x_ids[si, :L] = torch.tensor(full, device=device, dtype=torch.long)
             vis_mask[si, fp : fp + vn] = True
             pos_mask[si, max(0, p_len - 1) : L - 1] = True
@@ -381,7 +381,7 @@ def _eval_multimodal_mc4(
         off = 0
         seq_nlls: list[float] = []
         seq_ntoks: list[int] = []
-        for si, (_ii, _fp, _vn, p_len, L) in enumerate(vis_map):
+        for _si, (_ii, _fp, _vn, p_len, L) in enumerate(vis_map):
             nt = max(0, L - 1 - max(0, p_len - 1))
             seq_nlls.append(float(tok_nll[off : off + nt].sum().item()) if nt > 0 else 0.0)
             seq_ntoks.append(nt)

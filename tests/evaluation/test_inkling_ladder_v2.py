@@ -24,7 +24,11 @@ from archlab.evaluation.inkling_capability_ladder import (
     score_eval_item,
     summarize_records,
 )
-from archlab.evaluation.inkling_verifiers import RUN_PYTHON_TOOL_SPEC, verify_docmatix_qa, verify_docmatix_qa_v2
+from archlab.evaluation.inkling_verifiers import (
+    RUN_PYTHON_TOOL_SPEC,
+    verify_docmatix_qa,
+    verify_docmatix_qa_v2,
+)
 from archlab.evaluation.inkling_workplace_env import WorkplaceEpisode, workplace_state_match
 
 AUDIT_DIR = Path(__file__).resolve().parents[1]
@@ -249,7 +253,7 @@ class ScriptedEngine:
     scripts: dict[tuple[int, ...], list[list[int]]] = {}
     vocab = 200_064
     fed: list[list[int]] = []
-    instances: list["ScriptedEngine"] = []
+    instances: list[ScriptedEngine] = []
 
     def __init__(self, model, *, batch_size: int, schedule) -> None:
         self.batch_size = batch_size
@@ -365,7 +369,8 @@ def test_generation_records_budgets_and_raw_output(monkeypatch, tokenizer) -> No
         max_new_tokens=48,
         panel_max_new_tokens={"aime25": 256},
     )
-    n_tok = lambda text: len(tokenizer.encode(text, add_special_tokens=False))
+    def n_tok(text):
+        return len(tokenizer.encode(text, add_special_tokens=False))
     assert n_tok(tool_turn) < 48 < n_tok(rambling) < 240
     done = recs["gsm8k_0"]
     assert done["passed"] and not done["health"]["truncated"] and done["turns"] == 1

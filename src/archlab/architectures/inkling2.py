@@ -1387,6 +1387,7 @@ def export_inkling2_mm_safetensors(
     """Export BF16/FP32 multimodal Inkling-2-Mini weights in official safetensors key layout."""
     import shutil
     import tempfile
+
     from safetensors.torch import save_file
 
     out = Path(out_dir)
