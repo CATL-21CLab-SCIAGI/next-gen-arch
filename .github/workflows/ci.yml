@@ -47,12 +47,14 @@ jobs:
           enable-cache: true
           python-version: "3.12"
       - name: Install CPU verification tools
-        run: uv pip install --system "ruff>=0.12.0" "pytest>=9.0.0" "pyyaml>=6.0.3"
+        run: |
+          uv venv --python 3.12 /tmp/ci-venv
+          uv pip install --python /tmp/ci-venv/bin/python "ruff>=0.12.0" "pytest>=9.0.0" "pyyaml>=6.0.3"
       - name: Lint
-        run: ruff check src/archlab tests
+        run: /tmp/ci-venv/bin/ruff check src/archlab tests
       - name: Audit publication tree
-        run: PYTHONPATH=src python3 -m archlab.evaluation.publication_audit --output /tmp/publication-audit.json
+        run: PYTHONPATH=src /tmp/ci-venv/bin/python -m archlab.evaluation.publication_audit --output /tmp/publication-audit.json
       - name: CPU publication & site contract tests
         run: |
-          PYTHONPATH=src pytest -q tests/evaluation/test_publication_audit.py
+          PYTHONPATH=src /tmp/ci-venv/bin/pytest -q tests/evaluation/test_publication_audit.py
           node --test tests/site/research-pages.test.mjs
