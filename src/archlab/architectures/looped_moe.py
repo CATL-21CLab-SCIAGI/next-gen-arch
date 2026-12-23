@@ -906,8 +906,11 @@ class UntiedMoeAttention(nn.Module):
         elif self.use_triadic:
             out = forward_triadic_branch(self, hidden_states, q, k, v, self.scaling, doc_id=doc_id)
         elif q.is_cuda and dtype == torch.bfloat16:
-            if s >= 128 and s % 64 == 0 and doc_id is None:
-                out, _ = _fast_gqa_fwd_op(q, k, v, int(long_w), float(self.scaling))
+            if s >= 128 and s % 64 == 0 and self.head_dim in (64, 128):
+                if doc_id is None and torch.compiler.is_compiling():
+                    out, _ = _fast_gqa_fwd_op(q, k, v, int(long_w), float(self.scaling))
+                else:
+                    out = _FastGQAAttention.apply(q, k, v, int(long_w), float(self.scaling), doc_id)
             else:
                 out = tilelang_attention(q, k, v, scaling=self.scaling, long_window=long_w, doc_id=doc_id)
         else:

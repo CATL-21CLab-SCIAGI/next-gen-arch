@@ -1058,7 +1058,8 @@ def _tl_flash_gqa_fwd_k(
     scale_log2e = scale * LOG2E
     h_r1 = 1 if has_sink_rel == 1 else 0
     h_r2 = 1 if has_sink_rel == 2 else 0
-    use_rp_smem = 1 if (h_r2 and R_EXT <= 1024) else 0
+    tc5_r2 = 1 if (tcgen05 and h_r2) else 0
+    use_rp_smem = 1 if (h_r2 and not tcgen05 and R_EXT <= 1024) else 0
 
     @T.prim_func
     def main(
@@ -1081,6 +1082,8 @@ def _tl_flash_gqa_fwd_k(
             v_s = T.alloc_shared([BN, D], T.bfloat16)
             qr_s = T.alloc_shared([BQ if h_r2 else 1, 16 if h_r2 else 1], T.bfloat16)
             rp_s = T.alloc_shared([R_EXT if use_rp_smem else 1, 16 if use_rp_smem else 1], T.bfloat16)
+            rp_chunk_s = T.alloc_shared([128 if tc5_r2 else 1, 16 if tc5_r2 else 1], T.bfloat16)
+            rel_chunk_s = T.alloc_shared([BQ if tc5_r2 else 1, 128 if tc5_r2 else 1], T.bfloat16)
             doc_q_s = T.alloc_shared([BQ if has_doc else 1], T.int32)
             doc_k_s = T.alloc_shared([BN if has_doc else 1], T.int32)
             if tcgen05:
@@ -1093,6 +1096,11 @@ def _tl_flash_gqa_fwd_k(
                     s_tmem = T.alloc_tmem([BQ, BN], T.float32)
                 mb0 = T.alloc_barrier([1])
                 mb1 = T.alloc_barrier([1])
+                if tc5_r2:
+                    rel_tmem = T.alloc_tmem([BQ, 128], T.float32)
+                    mb_rel0 = T.alloc_barrier([1])
+                    mb_rel1 = T.alloc_barrier([1])
+                    rel_f = T.alloc_fragment([BQ, 128], T.float32)
                 pv_f = T.alloc_fragment([BQ, D], T.float32)
             else:
                 out_s = T.alloc_shared([BQ, D], T.bfloat16)
@@ -1134,35 +1142,64 @@ def _tl_flash_gqa_fwd_k(
                     T.clear(acc_s)
                     T.gemm(q_s, k_s, acc_s, transpose_B=True, policy=T.GemmWarpPolicy.FullRow)
                 d_min = bx * BQ - (kt + 1) * BN + 1
-                for i, j in T.Parallel(BQ, BN):
-                    qi = bx * BQ + i
-                    kj = kt * BN + j
-                    dist = qi - kj
-                    cond = (dist >= 0) and (dist < W) and (qi < N)
-                    if has_doc:
-                        cond = cond and ((doc_q_s[i] >> 1) == (doc_k_s[j] >> 1))
-                    if h_r1:
-                        acc_s[i, j] *= scale_log2e
-                        if (d_min < R_EXT) and (dist >= 0) and (dist < R_EXT) and (qi < N):
-                            acc_s[i, j] += (
-                                T.cast(
-                                    REL[b, h, T.min(N - 1, qi), T.max(0, T.min(R_EXT - 1, dist))],
-                                    "float32",
-                                )
-                                * LOG2E
-                            )
-                        val = acc_s[i, j]
-                    elif h_r2:
+                if tc5_r2:
+                    for i, j in T.Parallel(BQ, BN):
                         acc_s[i, j] *= scale
-                        if (d_min < R_EXT) and (dist >= 0) and (dist < R_EXT) and (qi < N):
-                            d_cl = T.max(0, T.min(R_EXT - 1, dist))
-                            for r in T.unroll(16):
-                                rp_v = rp_s[d_cl, r] if use_rp_smem else RPROJ[d_cl, r]
-                                acc_s[i, j] += T.cast(qr_s[i, r], "float32") * T.cast(rp_v, "float32")
-                        val = acc_s[i, j] * LOG2E
-                    else:
-                        val = acc_s[i, j] * scale_log2e
-                    acc_s[i, j] = T.if_then_else(cond, val, -1e30)
+                    for c_blk in T.unroll(2):
+                        for u, r in T.Parallel(128, 16):
+                            d_col = d_min + c_blk * 128 + u
+                            if (d_col >= 0) and (d_col < R_EXT):
+                                rp_chunk_s[u, r] = RPROJ[d_col, r]
+                            else:
+                                rp_chunk_s[u, r] = T.cast(0.0, "bfloat16")
+                        if c_blk == 0:
+                            T.gemm(qr_s, rp_chunk_s, rel_tmem, transpose_B=True, clear_accum=True, mbar=mb_rel0[0])
+                        else:
+                            T.gemm(qr_s, rp_chunk_s, rel_tmem, transpose_B=True, clear_accum=True, mbar=mb_rel1[0])
+                        T.copy(rel_tmem, rel_f)
+                        T.copy(rel_f, rel_chunk_s)
+                        for i, j in T.Parallel(BQ, BN):
+                            off = i - j + (BN - 1) - c_blk * 128
+                            if (off >= 0) and (off < 128):
+                                acc_s[i, j] += T.cast(rel_chunk_s[i, off], "float32")
+                    for i, j in T.Parallel(BQ, BN):
+                        qi = bx * BQ + i
+                        kj = kt * BN + j
+                        dist = qi - kj
+                        cond = (dist >= 0) and (dist < W) and (qi < N)
+                        if has_doc:
+                            cond = cond and ((doc_q_s[i] >> 1) == (doc_k_s[j] >> 1))
+                        acc_s[i, j] = T.if_then_else(cond, acc_s[i, j] * LOG2E, -1e30)
+                else:
+                    for i, j in T.Parallel(BQ, BN):
+                        qi = bx * BQ + i
+                        kj = kt * BN + j
+                        dist = qi - kj
+                        cond = (dist >= 0) and (dist < W) and (qi < N)
+                        if has_doc:
+                            cond = cond and ((doc_q_s[i] >> 1) == (doc_k_s[j] >> 1))
+                        if h_r1:
+                            acc_s[i, j] *= scale_log2e
+                            if (d_min < R_EXT) and (dist >= 0) and (dist < R_EXT) and (qi < N):
+                                acc_s[i, j] += (
+                                    T.cast(
+                                        REL[b, h, T.min(N - 1, qi), T.max(0, T.min(R_EXT - 1, dist))],
+                                        "float32",
+                                    )
+                                    * LOG2E
+                                )
+                            val = acc_s[i, j]
+                        elif h_r2:
+                            acc_s[i, j] *= scale
+                            if (d_min < R_EXT) and (dist >= 0) and (dist < R_EXT) and (qi < N):
+                                d_cl = T.max(0, T.min(R_EXT - 1, dist))
+                                for r in T.unroll(16):
+                                    rp_v = rp_s[d_cl, r] if use_rp_smem else RPROJ[d_cl, r]
+                                    acc_s[i, j] += T.cast(qr_s[i, r], "float32") * T.cast(rp_v, "float32")
+                            val = acc_s[i, j] * LOG2E
+                        else:
+                            val = acc_s[i, j] * scale_log2e
+                        acc_s[i, j] = T.if_then_else(cond, val, -1e30)
                 T.copy(scores_max, scores_max_prev)
                 T.reduce_max(acc_s, scores_max, dim=1, clear=False)
                 for i in T.Parallel(BQ):
@@ -1225,7 +1262,8 @@ def _tl_flash_gqa_bwd_dkdv_k(
     scale_log2e = scale * LOG2E
     h_r1 = 1 if has_sink_rel == 1 else 0
     h_r2 = 1 if has_sink_rel == 2 else 0
-    use_rp_smem = 1 if (h_r2 and R_EXT <= 1024) else 0
+    tc5_r2 = 1 if (tcgen05 and h_r2) else 0
+    use_rp_smem = 1 if (h_r2 and not tcgen05 and R_EXT <= 1024) else 0
 
     @T.prim_func
     def main(
@@ -1250,6 +1288,8 @@ def _tl_flash_gqa_bwd_dkdv_k(
             do_s = T.alloc_shared([BQ, D], T.bfloat16)
             qr_s = T.alloc_shared([BQ if h_r2 else 1, 16 if h_r2 else 1], T.bfloat16)
             rp_s = T.alloc_shared([R_EXT if use_rp_smem else 1, 16 if use_rp_smem else 1], T.bfloat16)
+            rp_chunk_s = T.alloc_shared([128 if tc5_r2 else 1, 16 if tc5_r2 else 1], T.bfloat16)
+            rel_chunk_s = T.alloc_shared([BQ if tc5_r2 else 1, 128 if tc5_r2 else 1], T.bfloat16)
             rel_tile_s = T.alloc_shared([BQ if h_r1 else 1, (BK + 2) if h_r1 else 1], T.bfloat16)
             lse_s = T.alloc_shared([BQ], T.float32)
             delta_s = T.alloc_shared([BQ], T.float32)
@@ -1266,6 +1306,11 @@ def _tl_flash_gqa_bwd_dkdv_k(
                 mb1 = T.alloc_barrier([1])
                 mb2 = T.alloc_barrier([1])
                 mb3 = T.alloc_barrier([1])
+                if tc5_r2:
+                    rel_tmem = T.alloc_tmem([BQ, 128], T.float32)
+                    mb_rel0 = T.alloc_barrier([1])
+                    mb_rel1 = T.alloc_barrier([1])
+                    rel_f = T.alloc_fragment([BQ, 128], T.float32)
             else:
                 dk_s = T.alloc_shared([BK, D], T.bfloat16)
                 dv_s = T.alloc_shared([BK, D], T.bfloat16)
@@ -1309,41 +1354,70 @@ def _tl_flash_gqa_bwd_dkdv_k(
                     T.clear(score)
                     T.gemm(k_s, q_s, score, transpose_B=True, policy=T.GemmWarpPolicy.FullRow)
                 d_min = qt * BQ - (bx + 1) * BK + 1
-                if h_r1:
-                    for j, i in T.Parallel(BQ, BK):
+                if tc5_r2:
+                    for i, j in T.Parallel(BK, BQ):
+                        score[i, j] *= scale
+                    for c_blk in T.unroll(2):
+                        for u, r in T.Parallel(128, 16):
+                            d_col = d_min + c_blk * 128 + u
+                            if (d_col >= 0) and (d_col < R_EXT):
+                                rp_chunk_s[u, r] = RPROJ[d_col, r]
+                            else:
+                                rp_chunk_s[u, r] = T.cast(0.0, "bfloat16")
+                        if c_blk == 0:
+                            T.gemm(qr_s, rp_chunk_s, rel_tmem, transpose_B=True, clear_accum=True, mbar=mb_rel0[0])
+                        else:
+                            T.gemm(qr_s, rp_chunk_s, rel_tmem, transpose_B=True, clear_accum=True, mbar=mb_rel1[0])
+                        T.copy(rel_tmem, rel_f)
+                        T.copy(rel_f, rel_chunk_s)
+                        for i, j in T.Parallel(BK, BQ):
+                            off = j - i + (BK - 1) - c_blk * 128
+                            if (off >= 0) and (off < 128):
+                                score[i, j] += T.cast(rel_chunk_s[j, off], "float32")
+                    for i, j in T.Parallel(BK, BQ):
                         qi = qt * BQ + j
                         ki = bx * BK + i
                         dist = qi - ki
-                        if (d_min < R_EXT) and (dist >= 0) and (dist < R_EXT) and (qi < N):
-                            rel_tile_s[j, i] = REL[
-                                b, h, T.min(N - 1, qi), T.max(0, T.min(R_EXT - 1, dist))
-                            ]
-                        else:
-                            rel_tile_s[j, i] = T.cast(0.0, "bfloat16")
-                for i, j in T.Parallel(BK, BQ):
-                    qi = qt * BQ + j
-                    ki = bx * BK + i
-                    dist = qi - ki
-                    cond = (dist >= 0) and (dist < W) and (qi < N)
-                    if has_doc:
-                        cond = cond and ((doc_q_s[j] >> 1) == (doc_k_s[i] >> 1))
+                        cond = (dist >= 0) and (dist < W) and (qi < N)
+                        if has_doc:
+                            cond = cond and ((doc_q_s[j] >> 1) == (doc_k_s[i] >> 1))
+                        score[i, j] = T.if_then_else(cond, T.exp2(score[i, j] * LOG2E - lse_s[j]), 0.0)
+                else:
                     if h_r1:
-                        score[i, j] = (
-                            score[i, j] * scale_log2e
-                            + T.cast(rel_tile_s[j, i], "float32") * LOG2E
-                        )
-                        sc = score[i, j] - lse_s[j]
-                    elif h_r2:
-                        score[i, j] *= scale
-                        if (d_min < R_EXT) and (dist >= 0) and (dist < R_EXT) and (qi < N):
-                            d_cl = T.max(0, T.min(R_EXT - 1, dist))
-                            for r in T.unroll(16):
-                                rp_v = rp_s[d_cl, r] if use_rp_smem else RPROJ[d_cl, r]
-                                score[i, j] += T.cast(qr_s[j, r], "float32") * T.cast(rp_v, "float32")
-                        sc = score[i, j] * LOG2E - lse_s[j]
-                    else:
-                        sc = score[i, j] * scale_log2e - lse_s[j]
-                    score[i, j] = T.if_then_else(cond, T.exp2(sc), 0.0)
+                        for j, i in T.Parallel(BQ, BK):
+                            qi = qt * BQ + j
+                            ki = bx * BK + i
+                            dist = qi - ki
+                            if (d_min < R_EXT) and (dist >= 0) and (dist < R_EXT) and (qi < N):
+                                rel_tile_s[j, i] = REL[
+                                    b, h, T.min(N - 1, qi), T.max(0, T.min(R_EXT - 1, dist))
+                                ]
+                            else:
+                                rel_tile_s[j, i] = T.cast(0.0, "bfloat16")
+                    for i, j in T.Parallel(BK, BQ):
+                        qi = qt * BQ + j
+                        ki = bx * BK + i
+                        dist = qi - ki
+                        cond = (dist >= 0) and (dist < W) and (qi < N)
+                        if has_doc:
+                            cond = cond and ((doc_q_s[j] >> 1) == (doc_k_s[i] >> 1))
+                        if h_r1:
+                            score[i, j] = (
+                                score[i, j] * scale_log2e
+                                + T.cast(rel_tile_s[j, i], "float32") * LOG2E
+                            )
+                            sc = score[i, j] - lse_s[j]
+                        elif h_r2:
+                            score[i, j] *= scale
+                            if (d_min < R_EXT) and (dist >= 0) and (dist < R_EXT) and (qi < N):
+                                d_cl = T.max(0, T.min(R_EXT - 1, dist))
+                                for r in T.unroll(16):
+                                    rp_v = rp_s[d_cl, r] if use_rp_smem else RPROJ[d_cl, r]
+                                    score[i, j] += T.cast(qr_s[j, r], "float32") * T.cast(rp_v, "float32")
+                            sc = score[i, j] * LOG2E - lse_s[j]
+                        else:
+                            sc = score[i, j] * scale_log2e - lse_s[j]
+                        score[i, j] = T.if_then_else(cond, T.exp2(sc), 0.0)
                 if tcgen05:
                     T.copy(score, p_s)
                     T.gemm(p_s, do_s, dv_tmem, clear_accum=(t == 0), mbar=mb1[0])
@@ -1434,7 +1508,9 @@ def _tl_flash_gqa_bwd_dq_k(
     write_drel = int(has_sink_rel == 1 or (has_sink_rel == 2 and dense_rel_grad))
     fused_dqr = int(has_sink_rel == 3 or (has_sink_rel == 2 and not dense_rel_grad))
     need_qr = int(read_fact or fused_dqr)
-    use_rp_smem = 1 if (read_fact and (R_EXT <= 512 or not tcgen05)) else 0
+    tc5_r2 = 1 if (tcgen05 and read_fact) else 0
+    tc5_dqr = 1 if (tc5_r2 and fused_dqr) else 0
+    use_rp_smem = 1 if (read_fact and not tcgen05 and R_EXT <= 512) else 0
 
     @T.prim_func
     def main(
@@ -1462,11 +1538,13 @@ def _tl_flash_gqa_bwd_dq_k(
             v_s = T.alloc_shared([BK, D], T.bfloat16)
             qr_s = T.alloc_shared([BQ if need_qr else 1, 16 if need_qr else 1], T.bfloat16)
             rp_s = T.alloc_shared([R_EXT if use_rp_smem else 1, 16 if use_rp_smem else 1], T.bfloat16)
+            rp_chunk_s = T.alloc_shared([128 if tc5_r2 else 1, 16 if tc5_r2 else 1], T.bfloat16)
+            band_s = T.alloc_shared([BQ if tc5_dqr else 1, 128 if tc5_dqr else 1], T.bfloat16)
             dqr_f = T.alloc_fragment([BQ if fused_dqr else 1, 16 if fused_dqr else 1], T.float32)
-            drp_f = T.alloc_fragment([(BQ + BK) if fused_dqr else 1, 16 if fused_dqr else 1], T.float32)
+            drp_f = T.alloc_fragment([(BQ + BK) if (fused_dqr and not tc5_dqr) else 1, 16 if (fused_dqr and not tc5_dqr) else 1], T.float32)
             lse_s = T.alloc_shared([BQ], T.float32)
             delta_s = T.alloc_shared([BQ], T.float32)
-            rel_s = T.alloc_shared([BQ if has_sink_rel else 1, BK if has_sink_rel else 1], T.bfloat16)
+            rel_s = T.alloc_shared([BQ if (has_sink_rel and not tc5_dqr) else 1, (128 if (tc5_r2 and not tc5_dqr) else BK) if (has_sink_rel and not tc5_dqr) else 1], T.bfloat16)
             doc_q_s = T.alloc_shared([BQ if has_doc else 1], T.int32)
             doc_k_s = T.alloc_shared([BK if has_doc else 1], T.int32)
             if tcgen05:
@@ -1477,6 +1555,19 @@ def _tl_flash_gqa_bwd_dq_k(
                 mb0 = T.alloc_barrier([1])
                 mb1 = T.alloc_barrier([1])
                 mb2 = T.alloc_barrier([1])
+                if tc5_r2:
+                    rel_tmem = T.alloc_tmem([BQ, 128], T.float32)
+                    mb_rel0 = T.alloc_barrier([1])
+                    mb_rel1 = T.alloc_barrier([1])
+                    rel_f = T.alloc_fragment([BQ, 128], T.float32)
+                if tc5_dqr:
+                    dqr_tmem = T.alloc_tmem([BQ, 16], T.float32)
+                    drp_tmem = T.alloc_tmem([128, 16], T.float32)
+                    mb_dqr0 = T.alloc_barrier([1])
+                    mb_dqr1 = T.alloc_barrier([1])
+                    mb_drp0 = T.alloc_barrier([1])
+                    mb_drp1 = T.alloc_barrier([1])
+                    drp_tmp = T.alloc_fragment([128, 16], T.float32)
             else:
                 dq_s = T.alloc_shared([BQ, D], T.bfloat16)
                 ds = T.alloc_fragment([BQ, BK], T.bfloat16)
@@ -1514,35 +1605,70 @@ def _tl_flash_gqa_bwd_dq_k(
                     T.clear(score)
                     T.gemm(q_s, k_s, score, transpose_B=True, policy=T.GemmWarpPolicy.FullRow)
                 d_base = by * BQ - (kt + 1) * BK + 1
-                for i, j in T.Parallel(BQ, BK):
-                    qi = by * BQ + i
-                    kj = kt * BK + j
-                    dist = qi - kj
-                    cond = (dist >= 0) and (dist < W) and (qi < N)
-                    if has_doc:
-                        cond = cond and ((doc_q_s[i] >> 1) == (doc_k_s[j] >> 1))
-                    if read_rel:
-                        score[i, j] *= scale_log2e
-                        if (d_base < R_EXT) and (dist >= 0) and (dist < R_EXT) and (qi < N):
-                            score[i, j] += (
-                                T.cast(
-                                    REL[b, h, T.min(N - 1, qi), T.max(0, T.min(R_EXT - 1, dist))],
-                                    "float32",
-                                )
-                                * LOG2E
-                            )
-                        sc = score[i, j] - lse_s[i]
-                    elif read_fact:
+                if tc5_r2:
+                    for i, j in T.Parallel(BQ, BK):
                         score[i, j] *= scale
-                        if (d_base < R_EXT) and (dist >= 0) and (dist < R_EXT) and (qi < N):
-                            d_cl = T.max(0, T.min(R_EXT - 1, dist))
-                            for r in T.unroll(16):
-                                rp_v = rp_s[d_cl, r] if use_rp_smem else RPROJ[d_cl, r]
-                                score[i, j] += T.cast(qr_s[i, r], "float32") * T.cast(rp_v, "float32")
-                        sc = score[i, j] * LOG2E - lse_s[i]
-                    else:
-                        sc = score[i, j] * scale_log2e - lse_s[i]
-                    score[i, j] = T.if_then_else(cond, T.exp2(sc), 0.0)
+                    for c_blk in T.unroll(2):
+                        for u, r in T.Parallel(128, 16):
+                            d_col = d_base + c_blk * 128 + u
+                            if (d_col >= 0) and (d_col < R_EXT):
+                                rp_chunk_s[u, r] = RPROJ[d_col, r]
+                            else:
+                                rp_chunk_s[u, r] = T.cast(0.0, "bfloat16")
+                        if c_blk == 0:
+                            T.gemm(qr_s, rp_chunk_s, rel_tmem, transpose_B=True, clear_accum=True, mbar=mb_rel0[0])
+                        else:
+                            T.gemm(qr_s, rp_chunk_s, rel_tmem, transpose_B=True, clear_accum=True, mbar=mb_rel1[0])
+                        T.copy(rel_tmem, rel_f)
+                        if tc5_dqr:
+                            T.copy(rel_f, band_s)
+                        else:
+                            T.copy(rel_f, rel_s)
+                        for i, j in T.Parallel(BQ, BK):
+                            off = i - j + (BK - 1) - c_blk * 128
+                            if (off >= 0) and (off < 128):
+                                if tc5_dqr:
+                                    score[i, j] += T.cast(band_s[i, off], "float32")
+                                else:
+                                    score[i, j] += T.cast(rel_s[i, off], "float32")
+                    for i, j in T.Parallel(BQ, BK):
+                        qi = by * BQ + i
+                        kj = kt * BK + j
+                        dist = qi - kj
+                        cond = (dist >= 0) and (dist < W) and (qi < N)
+                        if has_doc:
+                            cond = cond and ((doc_q_s[i] >> 1) == (doc_k_s[j] >> 1))
+                        score[i, j] = T.if_then_else(cond, T.exp2(score[i, j] * LOG2E - lse_s[i]), 0.0)
+                else:
+                    for i, j in T.Parallel(BQ, BK):
+                        qi = by * BQ + i
+                        kj = kt * BK + j
+                        dist = qi - kj
+                        cond = (dist >= 0) and (dist < W) and (qi < N)
+                        if has_doc:
+                            cond = cond and ((doc_q_s[i] >> 1) == (doc_k_s[j] >> 1))
+                        if read_rel:
+                            score[i, j] *= scale_log2e
+                            if (d_base < R_EXT) and (dist >= 0) and (dist < R_EXT) and (qi < N):
+                                score[i, j] += (
+                                    T.cast(
+                                        REL[b, h, T.min(N - 1, qi), T.max(0, T.min(R_EXT - 1, dist))],
+                                        "float32",
+                                    )
+                                    * LOG2E
+                                )
+                            sc = score[i, j] - lse_s[i]
+                        elif read_fact:
+                            score[i, j] *= scale
+                            if (d_base < R_EXT) and (dist >= 0) and (dist < R_EXT) and (qi < N):
+                                d_cl = T.max(0, T.min(R_EXT - 1, dist))
+                                for r in T.unroll(16):
+                                    rp_v = rp_s[d_cl, r] if use_rp_smem else RPROJ[d_cl, r]
+                                    score[i, j] += T.cast(qr_s[i, r], "float32") * T.cast(rp_v, "float32")
+                            sc = score[i, j] * LOG2E - lse_s[i]
+                        else:
+                            sc = score[i, j] * scale_log2e - lse_s[i]
+                        score[i, j] = T.if_then_else(cond, T.exp2(sc), 0.0)
                 if not tcgen05:
                     T.clear(dp)
                     T.gemm(do_s, v_s, dp, transpose_B=True, policy=T.GemmWarpPolicy.FullRow)
@@ -1559,6 +1685,12 @@ def _tl_flash_gqa_bwd_dq_k(
                             ds[i, j] = ds_val
                         if write_drel:
                             rel_s[i, BK - 1 - j] = T.cast(dl_val, "bfloat16")
+                        elif tc5_dqr:
+                            score[i, j] = T.if_then_else(
+                                (dist >= 0) and (dist < R_EXT) and (dist < W) and (qi < N),
+                                dl_val,
+                                0.0,
+                            )
                         else:
                             rel_s[i, j] = T.cast(
                                 T.if_then_else(
@@ -1588,6 +1720,31 @@ def _tl_flash_gqa_bwd_dq_k(
                         dist = d_base + i + c
                         if (d_base < R_EXT) and (dist >= 0) and (dist < R_EXT) and (dist < W) and (qi < N):
                             DREL[b, h, qi, dist] = rel_s[i, c]
+                elif tc5_dqr:
+                    for c_blk in T.unroll(2):
+                        for u, r in T.Parallel(128, 16):
+                            d_col = d_base + c_blk * 128 + u
+                            if (d_col >= 0) and (d_col < R_EXT):
+                                rp_chunk_s[u, r] = RPROJ[d_col, r]
+                            else:
+                                rp_chunk_s[u, r] = T.cast(0.0, "bfloat16")
+                        for i, u in T.Parallel(BQ, 128):
+                            band_s[i, u] = T.cast(0.0, "bfloat16")
+                        for i, j in T.Parallel(BQ, BK):
+                            u = i + (BK - 1) - j - c_blk * 128
+                            if (u >= 0) and (u < 128):
+                                band_s[i, u] = T.cast(score[i, j], "bfloat16")
+                        if c_blk == 0:
+                            T.gemm(band_s, rp_chunk_s, dqr_tmem, clear_accum=(kt == k_start), mbar=mb_dqr0[0])
+                            T.gemm(band_s, qr_s, drp_tmem, transpose_A=True, clear_accum=True, mbar=mb_drp0[0])
+                        else:
+                            T.gemm(band_s, rp_chunk_s, dqr_tmem, clear_accum=False, mbar=mb_dqr1[0])
+                            T.gemm(band_s, qr_s, drp_tmem, transpose_A=True, clear_accum=True, mbar=mb_drp1[0])
+                        T.copy(drp_tmem, drp_tmp)
+                        for u, r in T.Parallel(128, 16):
+                            d_idx = d_base + c_blk * 128 + u
+                            if (d_idx >= 0) and (d_idx < R_EXT) and (d_idx < W):
+                                T.atomic_add(DRPROJ[b * HQ + h, d_idx, r], drp_tmp[u, r])
                 elif fused_dqr:
                     for i, r in T.Parallel(BQ, 16):
                         if d_base < R_EXT:
@@ -1623,6 +1780,8 @@ def _tl_flash_gqa_bwd_dq_k(
                 T.copy(dq, dq_s)
                 T.copy(dq_s, DQ[b, by * BQ : (by + 1) * BQ, h, :])
             if fused_dqr:
+                if tc5_dqr and (k_end > k_start):
+                    T.copy(dqr_tmem, dqr_f)
                 T.copy(dqr_f, qr_s)
                 T.copy(qr_s, DQR[b, by * BQ : (by + 1) * BQ, h, :])
 
@@ -1630,6 +1789,8 @@ def _tl_flash_gqa_bwd_dq_k(
 
 
 def _use_dense_rel_bias(q: torch.Tensor, qr: torch.Tensor, rproj: torch.Tensor) -> bool:
+    if _use_tcgen05_gqa(q, int(q.shape[1]), int(q.shape[-1])):
+        return False
     r_ext = int(rproj.shape[1])
     total = int(q.shape[0]) * int(q.shape[1]) * int(q.shape[2]) * r_ext
     return (
@@ -2114,7 +2275,7 @@ def inkling2_attention(
             return _ink2_attn_ref_fwd(
                 q, k, v, (qr @ rproj.to(qr.dtype)).transpose(1, 2), sinks, int(window), float(scale), doc_id=doc_id
             )[0]
-        if doc_id is not None:
+        if doc_id is not None or (not torch.compiler.is_compiling()):
             return _Inkling2RelDocFn.apply(q, k, v, qr, rproj, sinks, doc_id, int(window), float(scale))
         return _inkling2_rel_attn_op(q, k, v, qr, rproj, sinks, int(window), float(scale))[0]
     if rel is None:

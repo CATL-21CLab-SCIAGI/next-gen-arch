@@ -985,6 +985,24 @@ class Rank64Controller(nn.Module):
 
     def forward(self, hidden_states: torch.Tensor, core_input: torch.Tensor) -> torch.Tensor:
         w_dt = self.ctrl_down.weight.dtype
+        if (
+            hidden_states.is_cuda
+            and w_dt == torch.bfloat16
+            and type(self.ctrl_down) is nn.Linear
+            and type(self.ctrl_forget) is nn.Linear
+            and type(self.ctrl_gain) is nn.Linear
+            and self.ctrl_forget.bias is None
+            and self.ctrl_gain.bias is None
+            and self.ctrl_forget.weight.dtype == torch.bfloat16
+            and self.ctrl_gain.weight.dtype == torch.bfloat16
+        ):
+            h_in = hidden_states if hidden_states.dtype == torch.bfloat16 else hidden_states.to(torch.bfloat16)
+            m_in = core_input if core_input.dtype == torch.bfloat16 else core_input.to(torch.bfloat16)
+            cat = torch.cat((self.norm_cur(h_in), self.norm_msg(m_in)), dim=-1)
+            z = self.ctrl_down(cat)
+            fg = F.linear(z, torch.cat((self.ctrl_forget.weight, self.ctrl_gain.weight), dim=0))
+            out = tl_rank64_gate_blend(h_in.contiguous(), m_in.contiguous(), fg)
+            return out if out.dtype == hidden_states.dtype else out.to(hidden_states.dtype)
         cat = torch.cat((self.norm_cur(hidden_states), self.norm_msg(core_input)), dim=-1).to(w_dt)
         z = self.ctrl_down(cat)
         if hidden_states.is_cuda and hidden_states.dtype == torch.bfloat16 and core_input.dtype == torch.bfloat16:
@@ -1000,10 +1018,70 @@ class CrossPassLoopLayer(nn.Module):
 
     def __init__(self, hidden_size: int, gate_rank: int = 64, eps: float = 1e-6):
         super().__init__()
-        self.msg_query = BlockAttentionResidual(int(hidden_size), eps=eps, gated=False, num_queries=4)
+        self.msg_query = BlockAttentionResidual(int(hidden_size), eps=eps, gated=False, num_queries=4, out_bf16=True)
         self.controllers = nn.ModuleList(
             [Rank64Controller(hidden_size, gate_rank, eps) for _ in range(4)]
         )
+
+    def forward_qkv(
+        self,
+        q_h: torch.Tensor,
+        k_h: torch.Tensor,
+        v_h: torch.Tensor,
+        msgs: tuple[torch.Tensor, ...],
+        *,
+        shared_qkv_input: bool = False,
+        return_stacked: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | torch.Tensor:
+        c0, c1, c2 = self.controllers[0], self.controllers[1], self.controllers[2]
+        fast = (
+            q_h.is_cuda
+            and q_h.dtype == torch.bfloat16
+            and k_h.dtype == torch.bfloat16
+            and v_h.dtype == torch.bfloat16
+            and msgs[0].dtype == torch.bfloat16
+            and msgs[1].dtype == torch.bfloat16
+            and msgs[2].dtype == torch.bfloat16
+            and all(
+                type(c.ctrl_down) is nn.Linear
+                and type(c.ctrl_forget) is nn.Linear
+                and type(c.ctrl_gain) is nn.Linear
+                and c.ctrl_down.bias is None
+                and c.ctrl_forget.bias is None
+                and c.ctrl_gain.bias is None
+                and c.ctrl_down.weight.dtype == torch.bfloat16
+                and c.ctrl_forget.weight.dtype == torch.bfloat16
+                and c.ctrl_gain.weight.dtype == torch.bfloat16
+                for c in (c0, c1, c2)
+            )
+        )
+        if fast:
+            b, s, h = q_h.shape
+            n_tok = b * s
+            m3 = torch.stack((msgs[0], msgs[1], msgs[2]), dim=0).contiguous()
+            nm3 = c0.norm_msg(m3.view(3 * n_tok, h)).view(3, n_tok, h)
+            if shared_qkv_input:
+                cur3 = q_h.unsqueeze(0).expand(3, b, s, h).contiguous()
+                nc3 = c0.norm_cur(q_h.reshape(n_tok, h)).unsqueeze(0).expand(3, n_tok, h)
+            else:
+                cur3 = torch.stack((q_h, k_h, v_h), dim=0).contiguous()
+                nc3 = c0.norm_cur(cur3.view(3 * n_tok, h)).view(3, n_tok, h)
+            cat3 = torch.cat((nc3, nm3), dim=-1)
+            w_down3 = torch.stack((c0.ctrl_down.weight, c1.ctrl_down.weight, c2.ctrl_down.weight), dim=0)
+            w_fg3 = torch.stack(
+                (
+                    torch.cat((c0.ctrl_forget.weight, c0.ctrl_gain.weight), dim=0),
+                    torch.cat((c1.ctrl_forget.weight, c1.ctrl_gain.weight), dim=0),
+                    torch.cat((c2.ctrl_forget.weight, c2.ctrl_gain.weight), dim=0),
+                ),
+                dim=0,
+            )
+            z3 = torch.bmm(cat3, w_down3.transpose(1, 2))
+            fg3 = torch.bmm(z3, w_fg3.transpose(1, 2)).view(3, b, s, 2 * h)
+            out3 = tl_rank64_gate_blend(cur3, m3, fg3)
+            return out3 if return_stacked else out3.unbind(0)
+        res = (c0(q_h, msgs[0]), c1(k_h, msgs[1]), c2(v_h, msgs[2]))
+        return torch.stack(res, dim=0) if return_stacked else res
 
 
 class GlmLoopResidualGate(nn.Module):
@@ -2107,9 +2185,6 @@ class SparseMoeBlock(nn.Module):
         orig_shape, dtype = hidden_states.shape, hidden_states.dtype
         b, s = orig_shape[0], orig_shape[1]
         x = hidden_states.reshape(-1, self.hidden_size)
-        if shared_out is None and self.shared_expert is not None:
-            shared_out = self.shared_expert(x)
-        sh_2d = None if shared_out is None else shared_out.reshape(-1, self.hidden_size)
         topk_weights, topk_indices = self._route(x, b, s, aux_accum, input_validity, visual_mask=visual_mask)
         if self.logical_to_physical is not None:
             topk_indices = self.logical_to_physical[topk_indices]
@@ -2119,6 +2194,9 @@ class SparseMoeBlock(nn.Module):
         group = dist.group.WORLD if ep_active else None
 
         if self.ep_size == 1 and x.is_cuda and x.dtype == torch.bfloat16 and self.gate_up_proj.dtype == torch.bfloat16:
+            if shared_out is None and self.shared_expert is not None:
+                shared_out = self.shared_expert(x)
+            sh_2d = None if shared_out is None else shared_out.reshape(-1, self.hidden_size)
             flat_exp = topk_indices.reshape(-1)
             order = torch.argsort(flat_exp.to(torch.int32), stable=True).to(torch.int32)
             counts_i32 = _expert_counts(flat_exp, self.num_local_experts)
@@ -2141,11 +2219,16 @@ class SparseMoeBlock(nn.Module):
             r_hit[dst_r, t_grid] = True
             # A peer receives one token row per participating rank and one slot
             # per selected expert. Exchange both counts in the same collective.
-            # The payload split readback also sizes both nonzero operations.
+            # Overlap the header all-to-all with shared_expert and weight cast.
             send_counts = _expert_counts(topk_indices, self.num_experts).view(self.ep_size, -1)
             header = torch.cat((r_hit.sum(1, dtype=torch.int32)[:, None], send_counts), dim=1)
             received = torch.empty_like(header)
-            dist.all_to_all_single(received, header, group=group)
+            header_req = dist.all_to_all_single(received, header, group=group, async_op=True)
+            if shared_out is None and self.shared_expert is not None:
+                shared_out = self.shared_expert(x)
+            sh_2d = None if shared_out is None else shared_out.reshape(-1, self.hidden_size)
+            topk_w_f = topk_weights.float()
+            header_req.wait()
             cnt_loc = received[:, 1:].sum(0, dtype=torch.int32)
             sizes = torch.cat((header[:, 0], received[:, 0], cnt_loc.sum(dtype=torch.int64).view(1))).tolist()
             send_splits, recv_splits = sizes[:self.ep_size], sizes[self.ep_size:2 * self.ep_size]
@@ -2158,7 +2241,7 @@ class SparseMoeBlock(nn.Module):
             u_slot = tp2u[dst_r, t_grid].long()
             exp_s = torch.full((m_su, k_top), -1, device=dev, dtype=torch.int32)
             exp_s[u_slot, k_grid] = loc_e
-            w_s = x.new_zeros((m_su, k_top), dtype=torch.float32).index_put((u_slot, k_grid), topk_weights.float())
+            w_s = x.new_zeros((m_su, k_top), dtype=torch.float32).index_put((u_slot, k_grid), topk_w_f)
             x_su = _MoeHomeGatherFn.apply(x, tok_u_i32, inv_home, self.ep_size)
             x_r, w_r, exp_r = _EPDispatchA2A.apply(
                 x_su, send_splits, recv_splits, group, self.ep_size, self.comm_quant, self.use_rht_comm, self.hidden_size, w_s, exp_s
@@ -2181,6 +2264,9 @@ class SparseMoeBlock(nn.Module):
 
         if self.ep_size > 1:
             raise RuntimeError("CPU / non-BF16 fallback does not support ep_size > 1")
+        if shared_out is None and self.shared_expert is not None:
+            shared_out = self.shared_expert(x)
+        sh_2d = None if shared_out is None else shared_out.reshape(-1, self.hidden_size)
         return self._run_bf16_experts_cpu(x, topk_weights, topk_indices, sh_2d).to(dtype).reshape(orig_shape)
 
 

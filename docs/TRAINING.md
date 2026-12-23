@@ -18,6 +18,30 @@ archlab-pretrain --arch looped_moe --preset 222-b --qualify
 
 Portable contracts live in [`recipes/pretrain/`](../recipes/pretrain/), including calibrated EP8 placement (`recipes/pretrain/inkling2_mini_ep8_placement_v1.json`) and TrainNova/Inkling/GLM-5/Limite recipes. Sustained 8× B300 measurements against Nanoarch are recorded in [NANOARCH_TRAINING_MFU.md](NANOARCH_TRAINING_MFU.md).
 
+### SM103 B300 Pure-TileLang Throughput & MFU Optimizations
+
+The eager SM103 (`TileLang 0.1.15`) training stack eliminates five kernel and dispatch bottlenecks while preserving `state_dict` compatibility and component/model numerical bounds:
+
+- **`2×128` `tcgen05` Toeplitz relative-bias GQA (`tilelang_attention.py`)**: replaces scalar Toeplitz bias loops with `2×128` Tensor Core `T.gemm` tiles across forward, `dk/dv`, and `dq/dqr/drp` backward kernels (`1.85–1.87×` faster `inkling2_attention` at `B=16, N=2048, doc_id=True`, with automatic warp-specialized producer/consumer named-barrier isolation), and routes `UntiedMoeAttention` packed-document GQA (`doc_id` enabled) through `_FastGQAAttention`.
+- **Single-pass BF16 `BlockAttentionResidual` & batched cross-pass controllers (`tilelang_ops.py`, `components.py`)**: caches up to `R <= 6` residual streams in registers to eliminate a second HBM read, emits BF16 directly for ungated Inkling-2 residual queries so `Rank64Controller` stays on Tensor Cores instead of falling back to FP32, and batches Q/K/V cross-pass gating via `CrossPassLoopLayer.forward_qkv`.
+- **16-row-aligned attention projection fusion (`inkling2.py`)**: fuses plain BF16 `(q, k, v, gate, r, sink)` linear projections (and 16-row-pads `N=12` `sink_proj`) with per-step `step_weight_cache()` packing and single-buffer backward slice-copy, plus batched sliding-attention `input_layernorm`.
+- **Chunked TF32-stabilized `HeadwiseMuon` & async EP header overlap (`headwise_muon.py`, `components.py`)**: bounds batched Newton-Schulz working sets with pre-allocated `bmm` buffers and TF32 stabilization steps (`3.17×` faster optimizer step on `5.11B` looped MoE), and overlaps MoE EP header `all_to_all_single` with shared-expert / routing weight work.
+- **Eager `autograd.Function` custom-op bypass (`tilelang_ops.py`, `tilelang_attention.py`)**: bypasses `@torch.library.custom_op` Python redispatch overhead across per-layer norms, short convolutions, L2 clips, `BlockAttentionResidual`, `tl_rank64_gate_blend`, and factored `inkling2_attention` when not `torch.compiler.is_compiling()`.
+
+Measured sustained step timings (`seq=2048, accum=4, doc_id=True`, streaming `distillation_head`, `2.25 PFLOP/s` dense BF16 peak per NVIDIA B300, NVFP4 `moe_only` unless noted):
+
+| Model / Preset | GPUs | `mb` | Opt / `gc` | Baseline `tok/s` (Step MFU) | Optimized `fb` (Compute MFU) | `opt` | Optimized `tot` | Optimized `tok/s` (Step MFU) | Peak GiB |
+| --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `inkling2 mm-r2-q38` (`5.11B`) | 1 | 16 | Muon, `gc=0` | `26,759` (`9.68%`) | `2,615.0 ms` (`18.12%`) | `481.2 ms` | `3,096.2 ms` | **`42,334` (`15.31%`)** | `223.14` |
+| `inkling2 r2-loop` (`3.8B`) | 1 | 16 | Muon, `gc=0` | `29,958` (`10.30%`) | `2,741.8 ms` (`16.44%`) | `502.7 ms` | `3,244.5 ms` | **`40,398` (`13.89%`)** | `195.77` |
+| `inkling2 r1-loop` (`0.81B`) | 1 | 32 | Muon, `gc=0` | `120,211` (`10.16%`) | `1,921.8 ms` (`11.53%`) | `74.7 ms` | `1,996.5 ms` | **`131,303` (`11.10%`)** | `107.71` |
+| `inkling2 r1-loop-201k` (`0.96B`) | 1 | 32 | Muon, `gc=0` | — | `2,608.9 ms` (`13.13%`) | `76.7 ms` | `2,685.6 ms` | **`97,611` (`12.76%`)** | `170.69` |
+| `inkling2 r1.5-loop` (`1.66B`) | 1 | 24 | Muon, `gc=0` | — | `3,388.5 ms` (`12.77%`) | `211.3 ms` | `3,599.8 ms` | **`54,617` (`12.02%`)** | `231.21` |
+| `untied_moe r2-1b` (`doc_id=True`) | 1 | 32 | AdamW, `gc=0` | `121,571` (`25.26%`) | `1,670.6 ms` (`32.60%`) | `38.2 ms` | `1,708.8 ms` | **`153,409` (`31.87%`)** | `150.06` |
+| `inkling2 mm-r2-q38` (`5.11B`, EP2 `cq=1`) | 2 | 24 | Muon, `gc=0` | — | `4,685.2 ms` (`15.17%`) | `250.7 ms` | `4,941.0 ms` | **`79,582` (`14.39%`)** | `254.26` |
+| `inkling-2-mini` (`26.4B`, EP2 `cq=0`) | 2 | 4 | AdamW, `gc=1` | — | `4,209.7 ms` (`10.60%`) | `334.9 ms` | `4,566.6 ms` | **`14,351` (`9.77%`)** | `257.84` |
+| `inkling-2-mini` (`26.4B`, EP2 `cq=1`) | 2 | 8 | Muon, `gc=1` | — | `7,049.5 ms` (`12.66%`) | `1,839.7 ms` | `8,911.0 ms` | **`14,709` (`10.01%`)** | `260.24` |
+
 ## 2. `Inkling-2-Mini` Full-Parameter SFT & `CISPO` RLVR
 
 [`src/archlab/training/inkling_posttrain.py`](../src/archlab/training/inkling_posttrain.py) runs on-policy `CISPO` RLVR (`third_party/verl`'s `compute_policy_loss_cispo`) and thinking-prefixed multimodal SFT polish for `Inkling-2-Mini` (`26.4B` total / `5.4B` active 3-pass looped MoE + `318.3M` 23-layer ViT) on 4× NVIDIA B300:

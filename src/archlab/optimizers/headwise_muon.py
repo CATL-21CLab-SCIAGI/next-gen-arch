@@ -60,22 +60,75 @@ def orthogonalized_direction(gradient: torch.Tensor, *, ns_dtype: str = "fp32") 
         raise ValueError(f"unsupported ns_dtype: {ns_dtype!r}")
     transpose = gradient.shape[-2] > gradient.shape[-1]
     x = gradient.mT if transpose else gradient
+    r, c = int(x.shape[-2]), int(x.shape[-1])
+    if x.is_cuda and x.ndim > 2:
+        flat_x = x.reshape(-1, r, c)
+        b_mat = int(flat_x.shape[0])
+        if b_mat > 1:
+            max_batch = max(1, (128 * 1024 * 1024) // max(1, r * c))
+            if b_mat > max_batch:
+                out = torch.empty_like(flat_x)
+                for s in range(0, b_mat, max_batch):
+                    e = min(b_mat, s + max_batch)
+                    out[s:e] = orthogonalized_direction(flat_x[s:e], ns_dtype=ns_dtype)
+                res = out.reshape_as(x)
+                return res.mT if transpose else res
     norm = x.norm(dim=(-2, -1), keepdim=True)
     # Guard exact zero without adding an epsilon that changes nonzero updates.
     x = x / torch.where(norm > 0, norm, torch.ones_like(norm))
     if ns_dtype == "bf16":
         xb = x.to(torch.bfloat16)
-        for a, b, c in [(3.4445, -4.775, 2.0315)] * 8:
-            xx = xb @ xb.mT
-            xb = a * xb + (b * xx + c * (xx @ xx)) @ xb
-        x = xb.float()
-        for a, b, c in [(2.0, -1.5, 0.5)] * 2:
-            xx = x @ x.mT
-            x = a * x + (b * xx + c * (xx @ xx)) @ x
+        if xb.ndim == 3 and xb.is_cuda:
+            b_mat = int(xb.shape[0])
+            xx = torch.empty((b_mat, r, r), device=xb.device, dtype=torch.bfloat16)
+            xx2 = torch.empty_like(xx)
+            for a, b, c_coef in [(3.4445, -4.775, 2.0315)] * 8:
+                torch.bmm(xb, xb.mT, out=xx)
+                torch.bmm(xx, xx, out=xx2)
+                xx2.mul_(c_coef).add_(xx, alpha=b)
+                xb = torch.bmm(xx2, xb).add_(xb, alpha=a)
+            x = xb.float()
+            prev_tf32 = torch.backends.cuda.matmul.allow_tf32
+            torch.backends.cuda.matmul.allow_tf32 = True
+            try:
+                xx_f = torch.empty((b_mat, r, r), device=x.device, dtype=torch.float32)
+                xx2_f = torch.empty_like(xx_f)
+                for a, b, c_coef in [(2.0, -1.5, 0.5)] * 2:
+                    torch.bmm(x, x.mT, out=xx_f)
+                    torch.bmm(xx_f, xx_f, out=xx2_f)
+                    xx2_f.mul_(c_coef).add_(xx_f, alpha=b)
+                    x = torch.bmm(xx2_f, x).add_(x, alpha=a)
+            finally:
+                torch.backends.cuda.matmul.allow_tf32 = prev_tf32
+        else:
+            for a, b, c_coef in [(3.4445, -4.775, 2.0315)] * 8:
+                xx = xb @ xb.mT
+                xb = a * xb + (b * xx + c_coef * (xx @ xx)) @ xb
+            x = xb.float()
+            prev_tf32 = torch.backends.cuda.matmul.allow_tf32 if x.is_cuda else False
+            if x.is_cuda:
+                torch.backends.cuda.matmul.allow_tf32 = True
+            try:
+                for a, b, c_coef in [(2.0, -1.5, 0.5)] * 2:
+                    xx = x @ x.mT
+                    x = a * x + (b * xx + c_coef * (xx @ xx)) @ x
+            finally:
+                if x.is_cuda:
+                    torch.backends.cuda.matmul.allow_tf32 = prev_tf32
     else:
-        for a, b, c in [(3.4445, -4.775, 2.0315)] * 8 + [(2.0, -1.5, 0.5)] * 2:
-            xx = x @ x.mT
-            x = a * x + (b * xx + c * (xx @ xx)) @ x
+        if x.ndim == 3 and x.is_cuda:
+            b_mat = int(x.shape[0])
+            xx = torch.empty((b_mat, r, r), device=x.device, dtype=torch.float32)
+            xx2 = torch.empty_like(xx)
+            for a, b, c_coef in [(3.4445, -4.775, 2.0315)] * 8 + [(2.0, -1.5, 0.5)] * 2:
+                torch.bmm(x, x.mT, out=xx)
+                torch.bmm(xx, xx, out=xx2)
+                xx2.mul_(c_coef).add_(xx, alpha=b)
+                x = torch.bmm(xx2, x).add_(x, alpha=a)
+        else:
+            for a, b, c_coef in [(3.4445, -4.775, 2.0315)] * 8 + [(2.0, -1.5, 0.5)] * 2:
+                xx = x @ x.mT
+                x = a * x + (b * xx + c_coef * (xx @ xx)) @ x
     return x.mT if transpose else x
 
 
@@ -144,39 +197,46 @@ class HeadwiseMuon(torch.optim.Optimizer):
                 buckets.setdefault(tuple(p.shape), []).append(p)
 
             for shape, plist in buckets.items():
-                if len(plist) == 1:
-                    p = plist[0]
-                    state = self.state[p]
-                    if not state:
-                        state["momentum_buffer"] = torch.zeros_like(p)
-                    m = state["momentum_buffer"]
-                    m.mul_(momentum).add_(p.grad)
-                    direction = p.grad + momentum * m
-                    matrices = direction if head_dim is None else direction.unflatten(0, (-1, head_dim))
+                chunk_sz = (
+                    max(1, (64 * 1024 * 1024) // max(1, math.prod(shape)))
+                    if (len(plist) > 1 and plist[0].is_cuda)
+                    else len(plist)
+                )
+                for start in range(0, len(plist), chunk_sz):
+                    sub = plist[start : start + chunk_sz]
+                    if len(sub) == 1:
+                        p = sub[0]
+                        state = self.state[p]
+                        if not state:
+                            state["momentum_buffer"] = torch.zeros_like(p)
+                        m = state["momentum_buffer"]
+                        m.mul_(momentum).add_(p.grad)
+                        direction = p.grad + momentum * m
+                        matrices = direction if head_dim is None else direction.unflatten(0, (-1, head_dim))
+                        update = orthogonalized_direction(matrices, ns_dtype=ns_dtype)
+                        scale = update_rms * math.sqrt(max(matrices.shape[-2:]))
+                        p.mul_(1.0 - lr * weight_decay)
+                        p.add_(update.reshape_as(p), alpha=-lr * scale)
+                        continue
+
+                    ms: list[torch.Tensor] = []
+                    grads: list[torch.Tensor] = []
+                    for p in sub:
+                        state = self.state[p]
+                        if not state:
+                            state["momentum_buffer"] = torch.zeros_like(p)
+                        ms.append(state["momentum_buffer"])
+                        grads.append(p.grad)
+                    torch._foreach_mul_(ms, momentum)
+                    torch._foreach_add_(ms, grads)
+                    dirs = torch._foreach_add(grads, ms, alpha=momentum)
+                    stacked = torch.stack(dirs, dim=0)
+                    matrices = stacked if head_dim is None else stacked.unflatten(1, (-1, head_dim))
                     update = orthogonalized_direction(matrices, ns_dtype=ns_dtype)
                     scale = update_rms * math.sqrt(max(matrices.shape[-2:]))
-                    p.mul_(1.0 - lr * weight_decay)
-                    p.add_(update.reshape_as(p), alpha=-lr * scale)
-                    continue
-
-                ms: list[torch.Tensor] = []
-                grads: list[torch.Tensor] = []
-                for p in plist:
-                    state = self.state[p]
-                    if not state:
-                        state["momentum_buffer"] = torch.zeros_like(p)
-                    ms.append(state["momentum_buffer"])
-                    grads.append(p.grad)
-                torch._foreach_mul_(ms, momentum)
-                torch._foreach_add_(ms, grads)
-                dirs = torch._foreach_add(grads, ms, alpha=momentum)
-                stacked = torch.stack(dirs, dim=0)
-                matrices = stacked if head_dim is None else stacked.unflatten(1, (-1, head_dim))
-                update = orthogonalized_direction(matrices, ns_dtype=ns_dtype)
-                scale = update_rms * math.sqrt(max(matrices.shape[-2:]))
-                torch._foreach_mul_(plist, 1.0 - lr * weight_decay)
-                upd_views = list(update.reshape(len(plist), *shape).unbind(0))
-                torch._foreach_add_(plist, upd_views, alpha=-lr * scale)
+                    torch._foreach_mul_(sub, 1.0 - lr * weight_decay)
+                    upd_views = list(update.reshape(len(sub), *shape).unbind(0))
+                    torch._foreach_add_(sub, upd_views, alpha=-lr * scale)
         return loss
 
 
