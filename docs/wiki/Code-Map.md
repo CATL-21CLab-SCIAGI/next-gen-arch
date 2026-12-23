@@ -4,31 +4,30 @@ Project Python lives in `src/archlab`. The distribution is `next-gen-arch`; impo
 
 | Directory | Owns |
 | --- | --- |
-| `training/` | Typed experiment contracts, model integration, admission and thin verl entry points |
-| `architectures/` | Limite preludes, TileLang attention kernels and numerical references |
-| `megatron/` | Native Limite bridge for verl's Megatron engine |
-| `data/`, `preprocessing/` | Reproducible indexes, conversion and provenance |
-| `evaluation/` | Benchmark selection, scoring and paired statistics |
-| `reporting/`, `tracking/` | Evidence readers, analysis and metric ingestion |
-| `storage/`, `serving/` | Verified artifact operations, export and inference utilities |
-| `qualification/` | Independent attention/decode numerical checks |
-| `prompts/` | Reusable versioned prompts |
-| `third_party/verl/` | Pinned upstream trainer, rollouts, checkpoints and monitoring |
+| `architectures/` | Pure-TileLang `0.1.15` models (`inkling2`, `inkling2_vision`, `inkling2_decode`, `looped_moe`, `glm5`, `limite`), TileLang attention/delta/quant kernels, and numerical references |
+| `optimizers/` | `HeadwiseMuon`, `MasterHeadwiseMuon`, `MasterAdamW` |
+| `training/` | `pretrain` (`archlab-pretrain`), `inkling_posttrain` (SFT & `CISPO` RLVR), `expert_placement`, `transplant`, `storage`, `dlc_sandbox`, and thin `verl` launchers |
+| `evaluation/` | `inkling_capability_ladder` (`3,068`-item suite), `lean_reward` (Lean `4.36.0` kernel checker), `inkling_workplace_env` (27-tool simulator), `inkling_verifiers`, `publication_audit` |
+| `data/`, `preprocessing/` | `ManifestStreamWindows`, `MegatronMixWindows`, `multimodal`, `inkling_posttrain_data`, `inkling_formal*`, dataset manifests and provenance |
+| `megatron/` | Native Limite & looped-MoE bridges for `verl`'s Megatron engine |
+| `reporting/`, `tracking/`, `storage/`, `serving/`, `qualification/`, `prompts/` | Evidence readers, metrics, verified OSS operations, serving utilities, numerical checks, reusable prompts |
+| `third_party/verl/` | Pinned upstream trainer, `CISPO` policy loss, rollout contracts, and monitoring |
 
 ## Maintained execution
 
-Use `archlab resolve`, `archlab qualify` and `archlab train`; see the [training guide](../TRAINING.md). verl owns RL execution. Architecture modules stay independent of trainers and optimizers. Megatron distributes training; TileLang supplies every project-owned kernel. These are separate configuration choices, each requiring evidence for the actual model combination.
+- **Pretraining & conversion**: `archlab-pretrain` (`recipes/pretrain/`).
+- **`Inkling-2-Mini` SFT & `CISPO` RLVR**: `python -m archlab.training.inkling_posttrain` and `python -m archlab.evaluation.inkling_capability_ladder` (`recipes/rl/README.md`, `recipes/sft/README.md`).
+- **Package-backed `verl` RL**: `archlab resolve`, `archlab qualify`, and `archlab train` ([`docs/TRAINING.md`](../TRAINING.md)).
+
+Architecture modules stay independent of trainers and optimizers. TileLang owns every project-owned kernel; Megatron distributes upstream `verl` workloads where declared.
 
 ## Retirement boundary
 
-The obsolete AutoModel Qwen/DeepSeek trainers, Limite custom warmup and math-evaluation queues, old campaign orchestration, and dedicated operational watchers were retired on 2026-10-17. Their numerical implementations and relevant tests remain; a retained reference module is not an admitted production launcher.
+All retired files are preserved locally with SHA-256 manifests under ignored `.legacy/`. Maintained code never imports `.legacy/`.
 
-Historical recipes and reports preserve scientific settings and results. Their old commands require the recorded immutable source revision; they do not identify current entry points. Production snapshots under ignored `results/` remain independent of this working tree.
+- **`2026-10-17` (`.legacy/20261017-execution-retirement/`)**: obsolete AutoModel Qwen/DeepSeek trainers, custom warmup/math-eval queues, old campaign watchers.
+- **`2026-11-01` (`.legacy/20261101-code-compact/`)**: unused request-file controllers, watchers, and shims.
+- **`2026-11-02` (`.legacy/20261102-tilelang-only/`)**: speedrun, Megatron scratch pretraining, Qwen3.8/DeepSeek-V4.1 scratch stacks, dormant model families, FA4/Triton kernels, and `cute-triadic-gdn`.
+- **`2026-12-23` (`.legacy/20261223-docs-retirement/`)**: 38 tracked obsolete August–October 2026 top-level reports (`DEEPSEEK_V41_*`, `QWEN38_*`, and superseded backend/RL notes), 8 local gitignored stragglers, and pre-rewrite snapshots of visible README/Wiki/recipe files.
 
-Checksum-verified originals of the retired files are kept locally in `.legacy/20261017-execution-retirement/`, with a manifest recording source revision and file hashes. Mixed test files were backed up before removing tests for retired executors. Maintained code never imports this archive. For historical reproduction, use an isolated checkout or snapshot instead of restoring compatibility modules into the maintained package.
-
-On 2026-11-01, the unused Qwen request-file controller, fixed matched-reasoning watcher, PIQA script shim, misnamed Flash-Next forwarding launcher and orphan Miles argv fixture were retired. Their dedicated tests were removed; PIQA identity tests now import `archlab.evaluation.qwen38_piqa` directly. Originals of every changed or deleted file are checksum-verified in ignored `.legacy/20261101-code-compact/`, with `MANIFEST.json` recording hashes and the source revision.
-
-On 2026-11-02 the codebase became TileLang-only and was cut to the active Limite, agentic-RL and teacher-SFT lines. Retired: speedrun, Megatron scratch pretraining and its launchers, Qwen3.8 (including PIQA), DeepSeek-V4.1 scratch/AutoModel/evaluation/serving, the kimi/frontier/sota/fog/dsa/engram/linsimp/prelude-loop families, Megatron simplicial pilots, Qwen3.5 architecture-switch distillation, the orphaned AutoModel Limite trainer with its warmup optimizer and static-context cache, the FA4 normal-attention backward, the Triton simplicial kernels (TileLang now owns training, decode and paged serving), and the `cute-triadic-gdn` delta kernels with their packed-document path (replaced by `architectures/tilelang_delta.py`). Originals, their recipes and dedicated tests are checksum-verified in ignored `.legacy/20261102-tilelang-only/MANIFEST.json`. Running jobs continue from their immutable source snapshots.
-
-[Browse source](https://github.com/CATL-21CLab-SCIAGI/next-gen-arch/tree/main/src/archlab) · [Browse recipes](https://github.com/CATL-21CLab-SCIAGI/next-gen-arch/tree/main/recipes)
+[Browse source](../../src/archlab) · [Browse recipes](../../recipes)

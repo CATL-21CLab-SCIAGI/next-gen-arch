@@ -1,10 +1,10 @@
-# Operational scripts
+# Operational Scripts
 
-- `evaluation/`: prepare and verify the pinned optional evaluation environment.
-- `patches/`: minimal upstream patches, pinned revisions and reproduction notes.
-- `check_distribution.py`: manually check a built wheel and source archive.
+- `stage_inkling2_mini_posttrain.py`: stage and verify `Inkling-2-Mini` SFT/RLVR datasets and evaluation panels.
+- `stage_multimodal_q38.py`: stage multimodal pretraining shards and tokenizer metadata.
+- `run_inkling_visual_actions.sh`: launch matched two-wave `Inkling-2-Mini` visual-action GRPO runs from an immutable snapshot.
+- `evaluation/`: prepare pinned optional evaluation runtimes, including `prepare_lean_reward.sh` (pinned Lean `4.36.0` + `PaperLib.Meta.Megatheorem`).
+- `patches/`: minimal upstream patches, pinned revisions, and reproducible checks (`verl`, `uni-agent`, `mimoagent`, `eval-pipeline`).
+- `check_distribution.py`: manually inspect a built wheel and source archive.
 
-Keep experiment settings in `recipes/` and reusable Python in `src/archlab`.
-Transplantation runs and reports are launched via `archlab.training.transplant`.
-Scripts are operational entrypoints, so they do not belong inside recipe folders.
-Retired originals are checksum-preserved in the ignored `.legacy/` archive.
+Keep portable experiment settings in `recipes/` and reusable Python in `src/archlab`. Retired scripts and originals are checksum-preserved under ignored `.legacy/`.

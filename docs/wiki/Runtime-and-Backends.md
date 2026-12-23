@@ -1,23 +1,19 @@
 # Runtime and Backends
 
-The current RL interface is the [package-backed training workflow](../TRAINING.md). verl owns training, rollout scheduling, checkpoints and monitoring.
+Core architecture research and pretraining execute on a single unified **pure-TileLang `0.1.15` + ATen/CUDA** backend (optional `torch.compile(..., backend="aot_eager")`, zero Triton/Inductor/CUTLASS `load_inline`/FlashAttn/FLA in core modules). Package-backed RL uses pinned `third_party/verl` with Megatron Core / Transformer Engine where declared.
 
-| Component | Role | Required evidence |
+| Component | Role | Key Verified Evidence |
 | --- | --- | --- |
-| verl | RL execution and serving coordination | Data, reward, rollout identity, policy lag and optimizer/restart checks |
-| Megatron Core / Transformer Engine | Distributed training and retained pretraining | Model construction, optimizer grouping, topology, checkpoint and numerical checks |
-| TileLang attention | Architecture-specific attention kernels | Forward/backward parity and end-to-end throughput for the model geometry |
+| TileLang `0.1.15` + ATen/CUDA | Attention, delta, quantization (SM103 NVFP4/MXFP8), and `Inkling-2-Mini` decode kernels | 8× B300 parity vs Nanoarch ([`NANOARCH_TRAINING_MFU.md`](../NANOARCH_TRAINING_MFU.md)); `3.03×` CUDA-Graph decode (`max_abs_diff = 0.0`) |
+| `third_party/verl` | `CISPO` policy loss (`compute_policy_loss_cispo`), RL orchestration, rollout contracts, monitoring | `Inkling-2-Mini` Waves 1–6 (`recipes/rl/README.md`) |
+| Megatron Core / Transformer Engine | Distributed training for package-backed `verl` RL/SFT contracts | Model construction, optimizer grouping, restart, and distributed parity gates ([`TRAINING.md`](../TRAINING.md)) |
+| Lean `4.36.0` + `PaperLib` | Kernel-verified formal theorem-proving reward | `lean_reward.py` transitive `sorryAx` and axiom audit ([`reference/lean-reward.md`](../reference/lean-reward.md)) |
+| `llama.cpp` + Ollama `>= 0.40.18` | Lossless BF16 GGUF serving (`inkling2_loop` + `inkling2v` `mmproj`) | `v0.40.25` verified `82/100` across all 16 panels & 5 Lean `4.36.0` kinds |
 
-Megatron and TileLang are not competing scheduler backends: the former distributes training, while the latter implements kernels. A configuration name or successful import does not qualify a model/backend combination.
+Use the validated container's PyTorch, CUDA, NCCL, Transformer Engine, and Megatron packages; record versions and upstream revisions rather than vendoring them. Hardware is NVIDIA B300 (even when NVML labels it `L20D`). Reference dense BF16 peak: `2.25e15` FLOP/s per B300.
 
-Use the validated container's PyTorch, CUDA, NCCL, Transformer Engine and Megatron packages. Record the container identity, imported paths, resolved versions and upstream revision. Production runs use immutable qualified source snapshots.
+## Parallelism & Legacy Boundary
 
-## Parallelism
+DP replicates data lanes; TP splits tensors; PP splits layers; CP splits context; EP partitions experts (`recipes/pretrain/inkling2_mini_ep8_placement_v1.json` calibrates EP8 placement for `Inkling-2-Mini`). Measure end-to-end throughput alongside learner-only MFU.
 
-DP replicates data lanes; TP splits tensors; PP splits layers; CP splits context; EP partitions experts. FSDP shards model state across its owner group. Record the actual groups and measure throughput: more parallelism may save memory while slowing execution.
-
-## Historical evidence
-
-The matched 10M study found architecture-delta correlation 0.971361 and matching directions for 13/15 variants. The backends were not numerically interchangeable. Speedrun retained a cold-start advantage; Megatron improved steady-state throughput in its qualified configuration.
-
-Legacy AutoModel execution, Miles RL and SGLang prototype launch paths are retired. See [Code Map](Code-Map.md) for the archive boundary and [Results](Results.md) for dated evidence.
+Legacy AutoModel execution, Miles RL, SGLang prototype launch paths, and Triton/FA4 kernels are retired; see [Code Map](Code-Map.md) and [Results](Results.md).

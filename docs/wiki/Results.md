@@ -1,34 +1,30 @@
 # Results
 
-**Historical campaign review:** 2026-09-22; Limite endpoint review: 2026-10-07. Values below are historical results, not live run status.
+**Latest update:** `2026-12-23`. Detailed receipts live under ignored `results/` and configured OSS storage; see [`docs/RESULTS.md`](../RESULTS.md) for the complete index.
 
-## Main findings
+## `Inkling-2-Mini` Multi-Wave RLVR (`3,068` Held-Out Items)
 
-| Experiment | Result | Interpretation |
+| Stage / Checkpoint | Formal (`139`) | Math | MM | Tool | 3-Domain | Strict Ret | Trunc | Rep Loop | Status |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `Base` (`Inkling-2-Mini`) | 0.7876 | 0.7511 | 0.5117 | 0.6833 | 0.6487 | 0.6746 | 0.1728 | 0.0457 | Baseline |
+| `Wave 1` (`cispo/upd_0048`) | — | 0.8159 | 0.5256 | 0.7225 | 0.6880 | 0.7929 | 0.1000 | 0.0331 | RLVR parent |
+| `Wave 2` (`upd_0032`) | 0.9190 | 0.8497 | 0.5257 | 0.7417 | 0.7057 | 0.8254 | 0.0625 | 0.0259 | Promoted |
+| `Wave 3` (`upd_0012`) | 0.9792 | 0.8588 | **0.5346** | 0.7375 | 0.7103 | **0.8417** | 0.0476 | 0.0186 | Promoted |
+| `Wave 4` (`upd_0016`) | 0.9722 | 0.8380 | 0.5318 | 0.7475 | 0.7058 | 0.8273 | **0.0430** | 0.0189 | Held back |
+| **`Wave 5` (`upd_0012`)** | **0.9815** | **0.8702** | 0.5324 | **0.7600** | **0.7209** | 0.8391 | 0.0434 | **0.0153** | **Active Champion** |
+
+- **Paired vs Base (`3,068` items)**: `2,298` both pass, `+283` gains, `-54` losses (`+229` net), `433` both fail.
+- **Wave 6 fast gate** (`18` constant-LR `6.0e-7` updates from `wave5_promoted_hf`): all 3 checkpoints held back on `formal_drop > 0.015`; `upd_0018` (`optimizer_state` kept) set new non-formal highs (`3-Domain = 0.7231`, `Tool = 0.7800`, `MM = 0.5236`, `MBPP = 0.91`, `IFEval = 0.90`, `sel = 0.7776`, `134/139` formal vs `136/139`).
+- **4× B300 speedups**: `3.03×` CUDA-Graph decode (`803.7 -> 2,437.7 tok/s`), `2.39×` batched `old_log_probs`/`CISPO` learner step.
+- **Ollama `v0.40.25` lossless BF16**: **`82/100`** (`79/97` strict `Base FAIL → Wave 5 PASS` flips) across all 16 panels and 5 Lean `4.36.0` kinds.
+
+## Pretraining MFU & Historical Comparisons
+
+| Experiment | Result | Record |
 | --- | --- | --- |
-| Original 100M/300M sweeps | GDN had strong BPB; Engram offered a favorable quality/throughput tradeoff | Scaling recipes gave larger variants more tokens; this is not a pure equal-token effect |
-| 10M backend comparison | Architecture-delta correlation 0.971361; 13/15 directions agree | Broad signal transfers, but the backends differ numerically |
-| Qwen W320, 3.003B tokens | CE: global 3.663525; local 3.641465; simplicial 3.649627 | Ordinary local attention won this pilot |
-| Frozen-pretrained Qwen | CE 1.936017 at initialization to 1.862897 at step 8000 | Learning occurred; no trained ordinary-adapter control isolates the mechanism |
-| DeepSeek final matched full fine-tuning | CE: normal 0.700900; simplicial 0.701895 | Small normal advantage; normal was also faster |
-| Original DeepSeek scratch pair | CE: normal 4.122233; simplicial 4.160268 at 240.875M tokens | Early-stopped comparison, not a converged 10B result |
+| 8× B300 pure-TileLang vs Nanoarch | Sustained Inkling-2-Mini EP8 `7.260%` MFU (`42,662 tok/s`); 7 pairs within `-0.375` to `+0.675` pp | [`NANOARCH_TRAINING_MFU.md`](../NANOARCH_TRAINING_MFU.md) |
+| TrainNova 1:1:1 / 2:2:2 & 540M higher-order | LoopedSparseMoe baselines & higher-order mixer ablations | [`trainnova-baselines.md`](../recorded-results/trainnova-baselines.md), [`trainnova-540-higher-order.md`](../recorded-results/trainnova-540-higher-order.md) |
+| Limite 10B endpoint comparison | AIME26 pass@1 `15.83%` normal vs `20.83%` 2-simplicial (single pair; parameter counts differ) | [Limite SFT comparison](Limite-SFT-Comparison.md) |
+| Original 100M/300M & Qwen/DeepSeek audits | Historical August–September 2026 snapshots | [`docs/RESULTS.md`](../RESULTS.md), [`TRAINING_CONCLUSIONS_20260922.md`](../TRAINING_CONCLUSIONS_20260922.md) |
 
-## Limite endpoint comparison
-
-At 10B total supervised targets, AIME26 mean pass@1 is 15.83% normal and 20.83% 2-simplicial (30 problems, four draws each, native full context). Subsequent historical RL gives 12.50% and 20.83%. These results do not isolate architecture: parameter counts differ, only one training pair is available, and historical SFT omitted most document endings. See the [complete SFT comparison](Limite-SFT-Comparison.md).
-
-## Interpretation limits
-
-- Completed comparisons do not establish a simplicial-specific capability advantage.
-- The DeepSeek full comparison has one training pair. Its evaluation bootstrap does not measure variation across training seeds.
-- Small capability subsets are regression screens, not proof of general equivalence.
-- Corrected random-feature runs are separate experiments; the invalid sampler's curves remain excluded.
-- Compare only compatible metrics, datasets, budgets and evaluation protocols.
-
-## Evidence map
-
-The repository's `docs/RESULTS.md` indexes the frozen campaigns.
-`docs/TRAINING_CONCLUSIONS_20260922.md` audits Qwen/DeepSeek lineages and source artifacts.
-Compact evidence is versioned under `docs/recorded-results/`; detailed runs may require team storage.
-
-**Next:** [Qwen Experiments](Qwen-Experiments.md) · [DeepSeek Experiments](DeepSeek-Experiments.md)
+**Historical pages:** [Qwen Experiments](Qwen-Experiments.md) · [DeepSeek Experiments](DeepSeek-Experiments.md) · [Math RL](Math-RL.md)

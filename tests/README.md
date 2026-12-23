@@ -1,21 +1,20 @@
 # Verification
 
-Tests follow the maintained code domains: `architectures`, `automodel`, `training`,
-`megatron`, `evaluation`, `data`, `storage`, `tracking`, `reporting`, and shared
-`contracts`. `reference` preserves speedrun behavior. `integration` contains the
-actual GPU/deployment admission probes; `site` covers the research site.
+Tests follow the maintained code domains: `architectures`, `optimizers`, `training`, `megatron`, `evaluation`, `data`, `storage`, `tracking`, `reporting`, and shared `contracts`. `integration` contains GPU/deployment admission probes; `site` covers the research site.
 
-Run focused tests for a change, then its relevant regression suite. The full CPU
-suite is `pytest -m 'not slow'`. Some tests open loopback sockets or use two CPU
-processes; use an environment that permits both. Keep test outputs under ignored
-`results/`. Tests import shared fixtures by their full `tests.<domain>` path.
-Live sandbox tests unpack task images and run namespace isolation checks; select
-them explicitly with `pytest tests/training/test_dlc_sandbox.py -m slow`.
+Run focused tests for a change, then the relevant regression suite. The full CPU suite is:
 
-Keep numerical, gradient, packing, truncation and checkpoint-resume evidence.
-Retire tests only with the obsolete behavior they exclusively cover. Fewer files
-is not a correctness metric. Tests stay separate from scientific recipe inputs.
+```bash
+pytest -m 'not slow'
+```
 
-CPU passes and skipped GPU tests never qualify production. Admission rejects
-missing, skipped or failed deployment probes and binds their reports to the
-exact source, configuration, upstream runtime, model and data identities.
+Notable suites for recent work:
+
+- `tests/training/test_inkling_posttrain_sft_cispo.py` — `CISPO` advantage shaping, `--no-deep-efficiency-bonus`, thinking-prefixed SFT splices
+- `tests/architectures/test_inkling2_mini_posttrain_arch.py` — `Inkling-2-Mini` construction, vision/decode invariants
+- `tests/evaluation/test_lean_reward.py` & `tests/evaluation/test_formal_papers_wave3.py` — Lean `4.36.0` kernel audit and unseen family disjointness
+- `tests/evaluation/test_inkling_ladder_v2.py` — Repaired Capability Ladder v2 verifiers and `WorkplaceEnv`
+- `tests/evaluation/test_publication_audit.py` — Git publication boundary and submodule audit
+- `tests/training/test_dlc_sandbox.py -m slow` — rootless namespace sandbox isolation checks
+
+CPU passes and skipped GPU tests never qualify production. Admission rejects missing, skipped, or failed deployment probes and binds receipts to the exact source, configuration, upstream runtime, model, and data identities.

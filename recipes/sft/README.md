@@ -1,117 +1,33 @@
-# Native agentic bootstrap
+# Supervised Fine-Tuning (SFT) Recipes
 
-`qwen35_9b_teacher_sft.yaml` is a separate, **unqualified** one-pass native-9B
-experiment composed directly with pinned verl's FSDP2 SFT trainer. It consumes
-successful native-27B trajectories from `archlab.data.teacher_trajectories`.
-Set `ARCHLAB_TEACHER_SFT_STUDENT`, `ARCHLAB_TEACHER_SFT_DATA`, and
-`ARCHLAB_TEACHER_SFT_OUTPUT` explicitly. The 262,144-token cap preserves complete
-episodes; preparation rejects longer episodes and never trains a silent prefix.
-Actual-model long-sequence optimizer/distributed/resume admission is required
-before production. Held-out 43-task paired evaluation and TB2.1 gate the later
-short RL experiment; offline training loss does not qualify it.
+## `Inkling-2-Mini` On-Policy Thinking-Prefixed Multimodal Polish
 
-The exporter requires a complete collection grid, an executable successful
-verifier receipt, unambiguous task/seed session identity, and no capped turns.
-It retains exact recorded token IDs and generated-token masks, with observations
-as context and no invented stop tokens. Teacher-only audio special IDs fail
-validation even if numerically inside the student's embedding table. Task IDs
-determine the train/validation split before success selection, and all held-out
-evaluation tasks are excluded. Manifests record selected membership and hashes.
+[`inkling2_mini_math_mm_tools_sft.yaml`](inkling2_mini_math_mm_tools_sft.yaml) pairs with [`../rl/inkling2_mini_math_mm_tools_cispo.yaml`](../rl/inkling2_mini_math_mm_tools_cispo.yaml) via [`src/archlab/training/inkling_posttrain.py`](../../src/archlab/training/inkling_posttrain.py).
+
+- **Why on-policy thinking prefixes are required**: Static off-policy SFT either induced repetition loops (`6.96%`), dropped held-out retention (`-0.04` to `-0.14` macro), or — when bare `<|content_text|>` answers lacked `<|content_thinking|>` — fought the checkpoint's `>99%` thinking-turn initiation prior (`docmatix_eval: 0.01`).
+- **Build & train**: `--mode build_onpolicy_mm_sft` collects greedy `docmatix_qa` rollouts from the Stage-2B `CISPO` checkpoint, keeps each rollout's exact closed `<|content_thinking|>...<|end_message|><|message_model|><|content_text|>` prefix (`loss_mask = 0`), supervises only declarative answer tails + self-replay anchors (`44.75%` doc supervised token share), and screens saved checkpoints with a 2-panel Multimodal Micro-Gate before full evaluation. `step_0012` cleared the micro-gate (`docmatix_eval: 0.42`, `chart_visual_math_eval: 0.9875`, `docmatix rep_loop: 0.03`) while `step_0024`/`step_0036` were vetoed (`rep_loop: 0.34`/`0.37`).
 
 ```bash
-python -m archlab.data.teacher_trajectories \
-  --collection "$ARCHLAB_TEACHER_COLLECTION" \
-  --student "$ARCHLAB_TEACHER_SFT_STUDENT" \
-  --heldout "$ARCHLAB_HELDOUT_MANIFEST" \
-  --output "$ARCHLAB_TEACHER_SFT_DATA" --max-length 262144
+torchrun --nproc_per_node=4 -m archlab.training.inkling_posttrain \
+  --mode build_onpolicy_mm_sft \
+  --checkpoint "$PARENT_CISPO_CKPT" \
+  --rlvr-dir "$RLVR_V1_DIR" \
+  --sft-dir "$SFT_V2_DIR" \
+  --out-dir "$MM_POLISH_DATA_DIR" \
+  --rollout-batch-size 256 --max-new-tokens 1024 --seed 20261217
+
+torchrun --nproc_per_node=4 -m archlab.training.inkling_posttrain \
+  --mode sft \
+  --checkpoint "$PARENT_CISPO_CKPT" \
+  --sft-dir "$MM_POLISH_DATA_DIR" \
+  --out-dir "$MM_POLISH_OUT_DIR" \
+  --total-steps 36 --global-batch-sequences 16 --eval-every 12 --save-every 12 \
+  --lr 3.0e-6 --vit-lr-mult 0.0 --weight-decay 0.0 --warmup-steps 3 \
+  --freeze-vision-tower --freeze-structural-loops --skip-optimizer-save
 ```
 
-`limite_agentic_bootstrap.yaml` starts a new full-weight assistant-only CE
-experiment from an immutable exported checkpoint. It composes pinned verl's
-`sft_trainer_engine` configuration with Megatron, then delegates directly to
-`verl.trainer.sft_trainer.run_sft`. Production qualification is separate.
+## Limite Agentic Bootstrap & Higher-Order Prelude Transplants
 
-Set `ARCHLAB_BOOTSTRAP_MODEL` to the exported normal control or simplicial
-conversion, `ARCHLAB_BOOTSTRAP_DATA` to prepared native trajectories, and
-`ARCHLAB_BOOTSTRAP_OUTPUT` to a new directory under ignored `results/`.
-Preparation must record source, tokenizer, template and checkpoint lineage in
-`manifest.json`, with `train.parquet` and `validation.parquet` alongside it.
-The initial bootstrap caps complete trajectories at 16,384 tokens; preparation
-and the resolved training configuration must agree. See
-[native demonstration preparation](../../docs/agentic-sft-data.md) for the data
-source, conversion and masking contract.
-Teacher demonstrations may use another tokenizer because preparation renders
-and tokenizes their text with the student contract. Direct token-logit KL
-requires identical token meanings and vocabulary support.
-
-Training verifies the export's conversion inventory, original-base download
-receipt, tokenizer/template identities and prepared data checksums. It records
-immutable resolved configuration, source hashes and asset receipt hashes in
-`bootstrap-launch.json`; changing those inputs requires a new output directory.
-Source hashes are checked again immediately before entering the upstream trainer.
-The existing **Limite — Full fine tuning** project receives console and MLflow
-metrics using the deployment's private tracking configuration.
-
-Resolve the portable contract before launching:
-
-```bash
-python -m archlab.training.bootstrap resolve \
-  recipes/sft/limite_agentic_bootstrap.yaml \
-  --output "$ARCHLAB_BOOTSTRAP_OUTPUT"
-
-torchrun --standalone --nnodes=1 --nproc_per_node=8 \
-  -m archlab.training.bootstrap train \
-  recipes/sft/limite_agentic_bootstrap.yaml \
-  --output "$ARCHLAB_BOOTSTRAP_OUTPUT"
-```
-
-For the matched control, provide its export and append
-`variant=normal name=limite-normal-agentic-bootstrap-v1`. Overrides of upstream
-settings use `settings.optim.lr=...` and the same literal paths as the recipe.
-
-Data parallelism is eight, with one complete sequence per microbatch. Dataset
-`pad_mode=no_padding` produces jagged tensors for verl's SFT loss; independently,
-`engine.use_remove_padding=false` retains native BSHD execution. The prepared
-loss mask marks assistant target tokens, including native turn EOS 151645,
-before shifting. User, system and tool observations remain context. The upstream
-loss performs the one-token shift and averages over supervised tokens. Sequences
-over the explicit maximum fail instead of truncating. This is supervised CE;
-success in an executable agent harness remains the acceptance criterion before RL.
-
-## Higher-order prelude transplants
-
-`limite_teacher_preludes.yaml` executes the adapter phase of
-`recipes/sft/limite/higher_order_preludes_math.yaml`: each arm trains only the
-zero-output preludes inserted into its own base export (`trainable_mode=adapter`)
-on verified RL142 solutions prepared by `archlab.data.limite_teacher_traces`.
-Override `insertion={...}` with the arm's exported prelude geometry and
-`settings.trainer.seed`; `trainable_mode=full insertion={}` selects the
-uninserted baseline. RL142 supervision ends with its native `<|endoftext|>`
-(`generation_eos_token_id=151643`).
-
-`recipes/sft/limite/variant_scaling_ladders.yaml` runs the same recipe with every
-weight trainable (`trainable_mode=full`) from a fresh insertion exported by
-`export_insertion(..., trainable_mode="full")`: one complete run per token
-rung, with the LR, `min_lr` and warmup steps overridden per run.
-
-`supervised_tokens` and `evaluations` make the token budget part of the contract.
-verl draws rows with `DistributedSampler(seed=0, drop_last=True)`, so composition
-replays that order over the prepared `loss_mask` column and sets the step count,
-epochs and the validation/checkpoint interval; the launch receipt records the
-exact supervised tokens at every evaluation. Checkpoints keep HF weights only,
-because bootstrap starts fresh rather than resuming. Inserted TileLang preludes
-run at runtime sequence lengths under the Megatron provider.
-
-`archlab.training.limite.export_trained_insertion` turns an adapter checkpoint
-back into a servable export. It requires the zero-output parent, the
-checkpoint's checksum receipt, the parent's exact tensor inventory, and a
-bit-identical backbone, and it keeps the parent's tokenizer and template files.
-Its receipt records the parent export and checkpoint receipt; with
-`trainable_mode="full"` the export is the parent of a full-weight phase, which
-bootstrap admits as `parent_stage=adapter_endpoint` only after re-verifying
-that lineage. Held-out pass@1 samples each export through `limite_teacher_traces generate
---record-logprobs`. `archlab.evaluation.limite_heldout admit` replays a fixed
-subset natively against those serving log-probabilities, and `summarize`
-scores only admitted models, with paired problem-clustered bootstrap
-intervals. Delta preludes have no cached decode and are compared by held-out
-CE only.
+- **`limite_agentic_bootstrap.yaml`**: full-weight assistant-only CE SFT via pinned `verl`'s `sft_trainer_engine` (Megatron, `pad_mode=no_padding`, `max_seq_len=16384`). Verify manifests, tokenizer/template identity, and source hashes with `python -m archlab.training.bootstrap resolve ...` before `torchrun --standalone --nnodes=1 --nproc_per_node=8 -m archlab.training.bootstrap train ...`. See [agentic SFT data](../../docs/agentic-sft-data.md).
+- **`limite_teacher_preludes.yaml`**: trains zero-output preludes (`trainable_mode=adapter` or `full` via `recipes/sft/limite/variant_scaling_ladders.yaml` / `higher_order_preludes_math.yaml`). Export trained adapters via `archlab.training.limite.export_trained_insertion`.
+- **`qwen35_9b_teacher_sft.yaml`**: unqualified one-pass FSDP2 SFT contract consuming verified native-27B trajectories from `archlab.data.teacher_trajectories` (`max_length=262144`).
