@@ -85,7 +85,6 @@ from archlab.architectures.tilelang_quant import (
 )
 
 _COMM_SEED_STATE = [0x9E3779B1]
-_MOE_M_FLOOR = 0
 
 
 def set_comm_seed(seed: int) -> None:
@@ -102,12 +101,31 @@ def current_optim_step_version() -> int:
     return int(_tlq._OPTIM_STEP_VERSION)
 
 
-def _bucket_moe_m(m: int) -> int:
-    if _MOE_M_FLOOR > 0:
-        req = max(int(m), int(_MOE_M_FLOOR))
-        step = max(32768, 1 << max(15, (req - 1).bit_length() - 2))
-        return ((req + step - 1) // step) * step
-    return max(1024, ((int(m) + 255) // 256) * 256)
+def _moe_workspace_rows(assignments, experts, typical_assignments, compact):
+    # Sum of per-expert counts rounded up to 256 is bounded even for skewed routing.
+    nonempty = min(experts, assignments)
+    bound = (nonempty + (assignments - nonempty) // 256) * 256
+    if not typical_assignments:
+        rows = max(1024, bound)
+        return rows, rows
+    # Transposed stochastic quantization addresses its Philox stream by this
+    # logical row extent. Preserve those coordinates as storage is compacted.
+    legacy_bound = max(bound, int(typical_assignments * 1.35) + experts * 256)
+    legacy_step = max(32768, 1 << max(15, (legacy_bound - 1).bit_length() - 2))
+    rng_rows = ((legacy_bound + legacy_step - 1) // legacy_step) * legacy_step
+    # Keep one common compact shape. Compiling each smaller 8K increment
+    # separately stalls all peers when a new routing imbalance first occurs.
+    grain = 1 << max(10, typical_assignments.bit_length() - 3)
+    typical_bound = typical_assignments + min(typical_assignments, experts) * 255
+    typical_rows = ((typical_bound + grain - 1) // grain) * grain
+    rows = min(typical_rows, rng_rows) if compact and bound <= typical_rows else rng_rows
+    return rows, rng_rows
+
+
+def _expert_counts(indices, experts):
+    flat = indices.reshape(-1).long()
+    counts = torch.zeros(experts, dtype=torch.int32, device=indices.device)
+    return counts.scatter_add_(0, flat, counts.new_ones(1).expand(flat.numel()))
 
 
 # ---------------------------------------------------------------------------
@@ -532,12 +550,16 @@ def apply_visit_gain(
     updated: torch.Tensor,
     pair: torch.Tensor,
     gate: torch.Tensor | None = None,
+    *,
+    reference_numerics: bool = False,
 ) -> torch.Tensor:
     """Apply residual visit gain pair `[a, b]` with optional per-token gate."""
-    if gate is None:
+    if gate is None and not reference_numerics:
         return tl_dual_scale_add(state, updated, pair[0], pair[1], round_bf16=False)
     wide = torch.promote_types(state.dtype, torch.float32)
     a, b = pair[0].to(wide), pair[1].to(wide)
+    if gate is None:
+        return (state.to(wide) * a + updated.to(wide) * b).to(state.dtype)
     g = gate.to(wide).unsqueeze(-1)
     return (state.to(wide) * (a + b * (1.0 - g)) + updated.to(wide) * (b * g)).to(state.dtype)
 
@@ -712,16 +734,19 @@ class LoopVisitHistory:
     def enter(self, start: torch.Tensor, visit: int) -> torch.Tensor:
         if not self.method.entry:
             return start
-        use_fast = start.is_cuda and start.dtype == torch.bfloat16 and start.size(-1) % 8 == 0 and start.numel() > 0
+        use_fast = (
+            not self.method.reference_numerics and start.is_cuda and start.dtype == torch.bfloat16
+            and start.size(-1) % 8 == 0 and start.numel() > 0
+        )
         w = self.projection.to(start.dtype) if self.projection is not None else None
         if self.retrieve_now and w is not None:
-            key = F.normalize(F.linear(_unit_rms(start, 1e-5), w[16:32]).float(), dim=-1, eps=1e-6)
+            key = F.normalize(F.linear(self._normalize(start), w[16:32]).float(), dim=-1, eps=1e-6)
             self.entries.append((key, start))
         if visit == 0:
             return start if self.retrieve_now else self.edc.warmup_entry(start)
         before = start
         if self.retrieve_now and w is not None:
-            query = F.normalize(F.linear(_unit_rms(start - self.anchor, 1e-5), w[:16]).float(), dim=-1, eps=1e-6)
+            query = F.normalize(F.linear(self._normalize(start - self.anchor), w[:16]).float(), dim=-1, eps=1e-6)
             if use_fast:
                 ks = torch.stack([k for k, _ in self.entries], dim=0)
                 vs = torch.stack([v for _, v in self.entries], dim=0)
@@ -754,12 +779,17 @@ class LoopVisitHistory:
         anchored = torch.lerp(self.anchor, before, t1)
         return torch.lerp(anchored, before, rf.to(before.dtype) if isinstance(rf, torch.Tensor) else rf)
 
+    def _normalize(self, value: torch.Tensor) -> torch.Tensor:
+        if self.method.reference_numerics:
+            return F.rms_norm(value, (value.shape[-1],), eps=1e-5)
+        return _unit_rms(value, 1e-5)
+
     def finish(self, start: torch.Tensor, raw: torch.Tensor, visit: int) -> torch.Tensor:
         if self.method.groups:
             self.blocks.append((raw, visit))
         if self.method.update == "delta" and self.score_rows is not None:
             diff = raw - start
-            diff_n = _unit_rms(diff, 1e-5)
+            diff_n = self._normalize(diff)
             score = (diff_n @ self.score_rows[0].to(diff.dtype)).float().unsqueeze(-1)
             weight = score.tanh().exp()
             if self.mean is None:
@@ -768,7 +798,9 @@ class LoopVisitHistory:
                 self.mass = self.mass * self.retention + weight
                 self.mean = torch.lerp(self.mean, diff, (weight / self.mass).to(diff.dtype))
             mass_sum = (1.0 - self.retention ** (visit + 1)) / (1.0 - self.retention)
-            return self.anchor + (mass_sum.to(self.mean.dtype) if isinstance(mass_sum, torch.Tensor) else mass_sum) * self.mean
+            if not self.method.reference_numerics and isinstance(mass_sum, torch.Tensor):
+                mass_sum = mass_sum.to(self.mean.dtype)
+            return self.anchor + mass_sum * self.mean
         return raw
 
     def exit(self, body: torch.Tensor) -> torch.Tensor:
@@ -778,7 +810,7 @@ class LoopVisitHistory:
         norms = torch.stack([self.norm[role * g : (role + 1) * g] for _, role in self.blocks])
         weights = (self.contrast_strength * (norms.float() - 1.0)).tanh() / (n**0.5)
         weights = weights - weights.mean(0)
-        if body.is_cuda and body.dtype == torch.bfloat16:
+        if not self.method.reference_numerics and body.is_cuda and body.dtype == torch.bfloat16:
             vs = torch.stack([v for v, _ in self.blocks], dim=0).unflatten(-1, (g, -1))
             return body + torch.einsum("ng,n...gd->...gd", weights.to(body.dtype), vs).flatten(-2)
         corr = sum((v.unflatten(-1, (g, -1)) * w.to(v.dtype)[:, None]).flatten(-2) for (v, _), w in zip(self.blocks, weights, strict=True))
@@ -799,9 +831,11 @@ class LoopWeave(nn.Module):
         share: bool = False,
         learn: bool = True,
         entry_gate: str = "learned",
+        reference_numerics: bool = False,
     ):
         super().__init__()
         self.entry, self.update = bool(entry), str(update)
+        self.reference_numerics = bool(reference_numerics)
         self.groups = next(g for g in (16, 8, 4, 2, 1) if width % g == 0 and width >= 4 * g) if readout == "contrast" else 0
         self.edc = nn.ModuleList(
             EDCParameters(
@@ -1442,7 +1476,7 @@ def _fast_moe_bwd_stage(
     dy_pad, xq, sfx, ox, wq, sfw, ow,
     e_loc, n_dim, k_dim, m_upper, num_m_tiles,
     tile_expert, tile_m_tile, expert_k256_range, k256_expert, active_m,
-    bn_w, mode, use_sr, use_4over6, nvfp4_bwd, ody=None,
+    bn_w, mode, use_sr, use_4over6, nvfp4_bwd, rng_rows, ody=None,
 ):
     dev = dy_pad.device
     dw = torch.empty((e_loc, n_dim, k_dim), device=dev, dtype=torch.bfloat16)
@@ -1454,7 +1488,7 @@ def _fast_moe_bwd_stage(
         sr_flag = False if mode == "mxfp8" else use_sr
         s1, s2, s3, sb = ((_next_philox_seed() for _ in range(4)) if sr_flag else (0, 0, 0, 0))
         dyq, sf_dy, dyt, sf_dyt = quantize_mxfp8_dual_utccp(
-            dy_pad, use_sr=sr_flag, seed_row=s1, seed_col=s2, active_m=active_m
+            dy_pad, use_sr=sr_flag, seed_row=s1, seed_col=s2, active_m=active_m, rng_rows=rng_rows
         )
         wt, sf_wt, _ = _get_cached_moe_wt(wq, sfw, ow, e_loc, n_dim, k_dim, mode, sr_flag, use_4o6, nvfp4_bwd, s3)
         grouped_mxfp8_tma_ws(num_m_tiles, e_loc, m_upper, k_dim, n_dim, block_N=bn_dx)(
@@ -1466,7 +1500,7 @@ def _fast_moe_bwd_stage(
         if mode == "mxfp8":
             _tl_batched_mxfp8_to_mxfp8_transpose_k(1, m_upper, k_dim, active_m=active_m)(xq, sfx, xt, sf_xt)
         else:
-            _tl_batched_nvfp4_to_mxfp8_sr_transpose_k(1, m_upper, k_dim, 256, int(sr_flag), active_m=active_m)(
+            _tl_batched_nvfp4_to_mxfp8_sr_transpose_k(1, m_upper, k_dim, 256, int(sr_flag), active_m=active_m, rng_rows=rng_rows)(
                 xq, sfx, ox, sb, xt, sf_xt
             )
         grouped_wgrad_mxfp8_tma_ws(e_loc, n_dim, k_dim, m_upper, block_N=bn_w)(
@@ -1502,7 +1536,7 @@ class _FastMoEGroupedFn(torch.autograd.Function):
     @staticmethod
     def forward(
         ctx, x_in, w1, w2, counts_i32, prob_in, mode, use_sr, use_4over6, nvfp4_bwd, g_cap, u_cap,
-        order_i32=None, topk=1, post_w=None, shared_out=None,
+        order_i32=None, topk=1, post_w=None, shared_out=None, ep_assignments=0,
     ):
         e_loc, two_i, h = w1.shape
         i_dim, direct = two_i // 2, int(order_i32 is not None)
@@ -1520,8 +1554,10 @@ class _FastMoEGroupedFn(torch.autograd.Function):
         dev = x_in.device
         align = 128 if mode == "bf16" else 256
         h_pad, i_pad = ((h + align - 1) // align) * align, ((i_dim + align - 1) // align) * align
-        two_i_pad, a_max = 2 * i_pad, min(e_loc, m_recv)
-        m_upper = _bucket_moe_m((a_max + (m_recv - a_max) // 256) * 256)
+        two_i_pad = 2 * i_pad
+        m_upper, ctx.rng_rows = _moe_workspace_rows(
+            m_recv, e_loc, int(ep_assignments), compact=not (use_sr and (nvfp4_bwd or mode == "nvfp4-naive")),
+        )
         num_m_tiles = m_upper // 128
         src_off, dst_off, tile_expert, tile_m_tile, expert_k256_range, k256_expert, active_m, row_valid, p2s, _ = _tl_moe_build_meta_k(e_loc, m_upper)(
             counts_i32.to(torch.int32)
@@ -1638,8 +1674,8 @@ class _FastMoEGroupedFn(torch.autograd.Function):
                 dy_out.new_zeros((t_tok if direct else 0, h), dtype=x_dtype),
                 dy_out.new_zeros((e_loc, two_i, h), dtype=w_dtype),
                 dy_out.new_zeros((e_loc, h, i_dim), dtype=w_dtype),
-                None, dp, None, None, None, None, None, None, None, None, dpw, dsh,
-            )
+                None, dp, None, None, None, None, None, None, None, None, dpw, dsh, None,
+            )[:len(ctx.needs_input_grad)]
         (e_loc, i_dim, i_pad, h, h_pad, m_recv, t_tok, m_upper, num_m_tiles, has_prob, direct, topk,
          has_pw, has_sh, mode, use_sr, use_4over6, nvfp4_bwd, g_cap, u_cap, x_dtype, w_dtype) = ctx.meta
         two_i_pad, dev = 2 * i_pad, dy_out.device
@@ -1710,7 +1746,7 @@ class _FastMoEGroupedFn(torch.autograd.Function):
             dact_pad, dw2_pad = _fast_moe_bwd_stage(
                 dy_pad, actq, sfact, oact, w2q, sfw2, ow2,
                 e_loc, h_pad, i_pad, m_upper, num_m_tiles, tile_expert, tile_m_tile,
-                expert_k256_range, k256_expert, active_m, bn_w2, mode, use_sr, use_4over6, nvfp4_bwd, ody=ody_arg,
+                expert_k256_range, k256_expert, active_m, bn_w2, mode, use_sr, use_4over6, nvfp4_bwd, ctx.rng_rows, ody=ody_arg,
             )
             del dy_pad
             dgu_pad = torch.empty((m_upper, two_i_pad), device=dev, dtype=torch.bfloat16)
@@ -1722,7 +1758,7 @@ class _FastMoEGroupedFn(torch.autograd.Function):
             dx_pad, dw1_pad = _fast_moe_bwd_stage(
                 dgu_pad, xq, sfx, ox, w1q, sfw1, ow1,
                 e_loc, two_i_pad, h_pad, m_upper, num_m_tiles, tile_expert, tile_m_tile,
-                expert_k256_range, k256_expert, active_m, bn_w1, mode, use_sr, use_4over6, nvfp4_bwd,
+                expert_k256_range, k256_expert, active_m, bn_w1, mode, use_sr, use_4over6, nvfp4_bwd, ctx.rng_rows,
             )
             del dgu_pad
         if i_pad == i_dim and h_pad == h:
@@ -1752,7 +1788,7 @@ class _FastMoEGroupedFn(torch.autograd.Function):
             _tl_moe_pack_pad_k(e_loc, h, h_pad, has_prob, 1)(dx_pad, dx_out, counts_i32, src_off, dst_off, dprob_pad, dprob_out)
             dp_res, dpw_res, dsh = (dprob_out if has_prob else None), None, None
         dx_res = dx_out if dx_out.dtype == x_dtype else dx_out.to(x_dtype)
-        return dx_res, dw1.to(w_dtype), dw2.to(w_dtype), None, dp_res, None, None, None, None, None, None, None, None, dpw_res, dsh
+        return (dx_res, dw1.to(w_dtype), dw2.to(w_dtype), None, dp_res, None, None, None, None, None, None, None, None, dpw_res, dsh, None)[:len(ctx.needs_input_grad)]
 
 
 class FastTop2RouterFn(torch.autograd.Function):
@@ -1795,7 +1831,7 @@ class FastTop2RouterFn(torch.autograd.Function):
 
 
 class TopKRouter(nn.Module):
-    """Sigmoid + noaux_tc bias-corrected top-k router (Inkling-2 & GLM-5)."""
+    """Sigmoid + noaux_tc bias-corrected top-k router (Inkling-2 & GLM-5) with optional modality stats."""
 
     def __init__(self, hidden_size: int, n_routed_experts: int, num_experts_per_tok: int, route_scale: float = 1.0):
         super().__init__()
@@ -1806,8 +1842,11 @@ class TopKRouter(nn.Module):
         self.weight = nn.Parameter(torch.empty(self.num_experts, self.hidden_dim, dtype=torch.float32))
         self.register_buffer("e_score_correction_bias", torch.zeros(self.num_experts, dtype=torch.float32))
         self.register_buffer("_step_expert_counts", torch.zeros(self.num_experts, dtype=torch.int64), persistent=False)
+        self.register_buffer("_step_visual_expert_counts", torch.zeros(self.num_experts, dtype=torch.int64), persistent=False)
 
-    def forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def forward(
+        self, hidden_states: torch.Tensor, visual_mask: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if hidden_states.is_cuda and hidden_states.dtype == torch.bfloat16:
             router_logits = F.linear(hidden_states.reshape(-1, self.hidden_dim), self.weight.to(torch.bfloat16)).float()
         else:
@@ -1820,19 +1859,33 @@ class TopKRouter(nn.Module):
         topk_weights = (topk_weights * self.route_scale).to(hidden_states.dtype)
         if self.training:
             with torch.no_grad():
-                counts = torch.bincount(topk_indices.reshape(-1), minlength=self.num_experts)
-                self._step_expert_counts.add_(counts.to(torch.int64))
+                flat = topk_indices.reshape(-1)
+                if visual_mask is None:
+                    ones = self._step_expert_counts.new_ones(1).expand(flat.numel())
+                    self._step_expert_counts.scatter_add_(0, flat, ones)
+                else:
+                    vm = visual_mask.reshape(-1, 1).expand(-1, self.top_k).reshape(-1).to(torch.bool)
+                    vis_w = vm.to(torch.int64)
+                    txt_w = 1 - vis_w
+                    self._step_expert_counts.scatter_add_(0, flat, txt_w)
+                    self._step_visual_expert_counts.scatter_add_(0, flat, vis_w)
         return router_logits, topk_weights, topk_indices
 
 
 @torch.no_grad()
-def update_router_biases(model: nn.Module, gamma: float = 1e-3) -> None:
+def update_router_biases(
+    model: nn.Module, gamma: float = 1e-3, *, return_stats: bool = False
+) -> dict[str, float] | None:
     """Apply zero-auxiliary-loss load-balancing bias update across all `TopKRouter` modules."""
     world = dist.get_world_size() if (dist.is_available() and dist.is_initialized()) else 1
     by_e: dict[int, list[nn.Module]] = {}
     for mod in model.modules():
         if hasattr(mod, "_step_expert_counts") and hasattr(mod, "e_score_correction_bias"):
             by_e.setdefault(int(mod.num_experts), []).append(mod)
+    max_ratios: list[float] = []
+    min_ratios: list[float] = []
+    dead_total = 0
+    vis_max_ratios: list[float] = []
     for num_e, gates in by_e.items():
         stacked = torch.stack([g._step_expert_counts for g in gates], dim=0)
         if world > 1:
@@ -1840,9 +1893,38 @@ def update_router_biases(model: nn.Module, gamma: float = 1e-3) -> None:
         totals = stacked.sum(dim=-1, keepdim=True)
         mean = totals.float() / float(num_e)
         delta = torch.where(totals > 0, torch.sign(stacked.float() - mean), 0.0)
+        if return_stats and bool((totals > 0).any()):
+            sf = stacked.float()
+            pos = (totals.squeeze(-1) > 0)
+            ratios_max = (sf[pos].max(dim=-1).values / mean[pos].squeeze(-1).clamp_min(1.0)).mean().item()
+            ratios_min = (sf[pos].min(dim=-1).values / mean[pos].squeeze(-1).clamp_min(1.0)).mean().item()
+            max_ratios.append(float(ratios_max))
+            min_ratios.append(float(ratios_min))
+            dead_total += int((stacked[pos] == 0).sum().item())
+        if return_stats and hasattr(gates[0], "_step_visual_expert_counts"):
+            vis_stacked = torch.stack([g._step_visual_expert_counts for g in gates], dim=0)
+            if world > 1:
+                dist.all_reduce(vis_stacked, op=dist.ReduceOp.SUM)
+            vis_totals = vis_stacked.sum(dim=-1)
+            vpos = vis_totals > 0
+            if bool(vpos.any()):
+                vmean = (vis_totals[vpos].float() / float(num_e)).clamp_min(1.0)
+                vis_max_ratios.append(float((vis_stacked[vpos].float().max(dim=-1).values / vmean).mean().item()))
         for idx, g in enumerate(gates):
             g.e_score_correction_bias.data.sub_(float(gamma) * delta[idx])
             g._step_expert_counts.zero_()
+            if hasattr(g, "_step_visual_expert_counts"):
+                g._step_visual_expert_counts.zero_()
+    if not return_stats:
+        return None
+    stats: dict[str, float] = {}
+    if max_ratios:
+        stats["moe_max_mean"] = sum(max_ratios) / len(max_ratios)
+        stats["moe_min_mean"] = sum(min_ratios) / len(min_ratios)
+        stats["moe_dead"] = float(dead_total)
+    if vis_max_ratios:
+        stats["moe_vis_max_mean"] = sum(vis_max_ratios) / len(vis_max_ratios)
+    return stats
 
 
 @torch.no_grad()
@@ -1901,6 +1983,7 @@ class SparseMoeBlock(nn.Module):
         self.swiglu_fp32 = bool(swiglu_fp32)
         self.ep_size = int(ep_size)
         self.ep_rank = int(ep_rank)
+        self.register_buffer("logical_to_physical", None, persistent=False)
         if self.num_experts % self.ep_size != 0:
             raise ValueError(f"n_routed_experts={self.num_experts} not divisible by ep_size={self.ep_size}")
         self.num_local_experts = self.num_experts // self.ep_size
@@ -1941,14 +2024,23 @@ class SparseMoeBlock(nn.Module):
         self.use_rht_comm = True
 
     def _route(
-        self, hidden_2d: torch.Tensor, b: int, s: int, aux_accum: list | None
+        self,
+        hidden_2d: torch.Tensor,
+        b: int,
+        s: int,
+        aux_accum: list | None,
+        input_validity: torch.Tensor | None = None,
+        visual_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if self.router_type == "sigmoid_bias":
-            _, weights, indices = self.gate(hidden_2d)
+            _, weights, indices = self.gate(hidden_2d, visual_mask=visual_mask)
             return weights, indices
         logits = F.linear(hidden_2d.float(), self.router.weight.float())
         need_aux = bool(aux_accum is not None and self.aux_coeff > 0 and torch.is_grad_enabled())
-        if hidden_2d.is_cuda and self.topk == 2 and self.num_experts <= 128 and logits.dtype == torch.float32:
+        if (
+            (not need_aux or input_validity is None) and hidden_2d.is_cuda and self.topk == 2
+            and self.num_experts <= 128 and logits.dtype == torch.float32
+        ):
             weights, indices, aux_loss = FastTop2RouterFn.apply(
                 logits.view(b, s, self.num_experts), need_aux, float(self.aux_coeff)
             )
@@ -1961,12 +2053,19 @@ class SparseMoeBlock(nn.Module):
         if need_aux:
             probs_all = logits.softmax(-1).view(b, s, self.num_experts)
             counts_be = torch.zeros((b, self.num_experts), device=logits.device, dtype=torch.float32)
+            if input_validity is None:
+                valid_assignments = torch.ones((1, 1), device=logits.device, dtype=torch.float32).expand(b, s * self.topk)
+                valid_tokens = float(max(1, s))
+            else:
+                valid_assignments = input_validity.unsqueeze(-1).expand(b, s, self.topk).reshape(b, s * self.topk).float()
+                valid_tokens = input_validity.sum(dim=1).clamp_min(1)
+                probs_all = probs_all * input_validity.unsqueeze(-1)
             counts_be.scatter_add_(
                 1,
                 indices.view(b, s * self.topk),
-                torch.ones((1, 1), device=logits.device, dtype=torch.float32).expand(b, s * self.topk),
+                valid_assignments,
             )
-            weighted = (probs_all.sum(dim=1) * counts_be).sum(dim=-1) / float(max(1, s))
+            weighted = (probs_all.sum(dim=1) * counts_be).sum(dim=-1) / valid_tokens
             aux_accum.append(weighted.sum() * (self.num_experts * self.aux_coeff / self.topk))
         return weights, indices
 
@@ -1987,7 +2086,9 @@ class SparseMoeBlock(nn.Module):
                 if self.u_cap > 0.0:
                     act = act * (self.u_cap * torch.tanh(u.float() / self.u_cap))
                 else:
-                    act = act * (u.float() if self.swiglu_fp32 else u.float())
+                    act = act * u.float()
+                if not self.swiglu_fp32:
+                    act = act.to(x_2d.dtype).float()
                 act = (act * topk_weights[tok, slot, None].float()).to(x_2d.dtype)
                 out.index_add_(0, tok, F.linear(act, self.down_proj[e]).float())
         if shared_out is not None:
@@ -1999,6 +2100,9 @@ class SparseMoeBlock(nn.Module):
         hidden_states: torch.Tensor,
         shared_out: torch.Tensor | None = None,
         aux_accum: list | None = None,
+        *,
+        input_validity: torch.Tensor | None = None,
+        visual_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         orig_shape, dtype = hidden_states.shape, hidden_states.dtype
         b, s = orig_shape[0], orig_shape[1]
@@ -2006,16 +2110,18 @@ class SparseMoeBlock(nn.Module):
         if shared_out is None and self.shared_expert is not None:
             shared_out = self.shared_expert(x)
         sh_2d = None if shared_out is None else shared_out.reshape(-1, self.hidden_size)
-        topk_weights, topk_indices = self._route(x, b, s, aux_accum)
+        topk_weights, topk_indices = self._route(x, b, s, aux_accum, input_validity, visual_mask=visual_mask)
+        if self.logical_to_physical is not None:
+            topk_indices = self.logical_to_physical[topk_indices]
         k_top = topk_indices.shape[1]
         pre_scale = self.router_type == "softmax_aux"
         ep_active = self.ep_size > 1 and dist.is_available() and dist.is_initialized()
         group = dist.group.WORLD if ep_active else None
 
-        if self.ep_size == 1 and not self.comm_quant and x.is_cuda and x.dtype == torch.bfloat16 and self.gate_up_proj.dtype == torch.bfloat16:
+        if self.ep_size == 1 and x.is_cuda and x.dtype == torch.bfloat16 and self.gate_up_proj.dtype == torch.bfloat16:
             flat_exp = topk_indices.reshape(-1)
             order = torch.argsort(flat_exp.to(torch.int32), stable=True).to(torch.int32)
-            counts_i32 = torch.bincount(flat_exp, minlength=self.num_local_experts).to(torch.int32)
+            counts_i32 = _expert_counts(flat_exp, self.num_local_experts)
             flat_w = topk_weights.reshape(-1).float()
             out = _FastMoEGroupedFn.apply(
                 x, self.gate_up_proj, self.down_proj, counts_i32,
@@ -2026,7 +2132,6 @@ class SparseMoeBlock(nn.Module):
             return out.to(dtype).reshape(orig_shape)
 
         if ep_active and x.is_cuda and x.dtype == torch.bfloat16 and self.gate_up_proj.dtype == torch.bfloat16:
-            global _MOE_M_FLOOR
             t_tok, dev = x.shape[0], x.device
             dst_r = torch.div(topk_indices, self.num_local_experts, rounding_mode="floor")
             loc_e = (topk_indices % self.num_local_experts).to(torch.int32)
@@ -2034,13 +2139,19 @@ class SparseMoeBlock(nn.Module):
             k_grid = torch.arange(k_top, device=dev).unsqueeze(0).expand(t_tok, k_top)
             r_hit = torch.zeros((self.ep_size, t_tok), device=dev, dtype=torch.bool)
             r_hit[dst_r, t_grid] = True
-            send_cnt = r_hit.sum(dim=1, dtype=torch.int64)
-            recv_cnt = torch.empty_like(send_cnt)
-            dist.all_to_all_single(recv_cnt, send_cnt, group=group)
-            splits_l = torch.stack((send_cnt, recv_cnt), dim=0).tolist()
-            send_splits, recv_splits = splits_l[0], splits_l[1]
-            p_idx, tok_u = torch.nonzero(r_hit, as_tuple=True)
-            m_su, tok_u_i32 = int(tok_u.numel()), tok_u.to(torch.int32).contiguous()
+            # A peer receives one token row per participating rank and one slot
+            # per selected expert. Exchange both counts in the same collective.
+            # The payload split readback also sizes both nonzero operations.
+            send_counts = _expert_counts(topk_indices, self.num_experts).view(self.ep_size, -1)
+            header = torch.cat((r_hit.sum(1, dtype=torch.int32)[:, None], send_counts), dim=1)
+            received = torch.empty_like(header)
+            dist.all_to_all_single(received, header, group=group)
+            cnt_loc = received[:, 1:].sum(0, dtype=torch.int32)
+            sizes = torch.cat((header[:, 0], received[:, 0], cnt_loc.sum(dtype=torch.int64).view(1))).tolist()
+            send_splits, recv_splits = sizes[:self.ep_size], sizes[self.ep_size:2 * self.ep_size]
+            m_su = sum(send_splits)
+            p_idx, tok_u = torch.nonzero_static(r_hit, size=m_su).unbind(1)
+            tok_u_i32 = tok_u.to(torch.int32).contiguous()
             tp2u = torch.full((self.ep_size, t_tok), -1, device=dev, dtype=torch.int32)
             tp2u[p_idx, tok_u] = torch.arange(m_su, device=dev, dtype=torch.int32)
             inv_home = tp2u.t().contiguous()
@@ -2053,21 +2164,16 @@ class SparseMoeBlock(nn.Module):
                 x_su, send_splits, recv_splits, group, self.ep_size, self.comm_quant, self.use_rht_comm, self.hidden_size, w_s, exp_s
             )
             eflat = exp_r.reshape(-1)
-            act_ord = torch.nonzero(eflat >= 0, as_tuple=False).squeeze(-1).to(torch.int32)
+            act_ord = torch.nonzero_static(eflat >= 0, size=sizes[-1]).flatten().to(torch.int32)
             act_exp = eflat.index_select(0, act_ord.long())
             ord_loc = act_ord.index_select(0, torch.argsort(act_exp, stable=True))
-            cnt_loc = torch.bincount(act_exp, minlength=self.num_local_experts).to(torch.int32)
             w_flat = w_r.reshape(-1)
-            _MOE_M_FLOOR = int(t_tok * k_top * 1.35) + self.num_local_experts * 256
-            try:
-                y_r = _FastMoEGroupedFn.apply(
-                    x_r, self.gate_up_proj, self.down_proj, cnt_loc,
-                    (w_flat if pre_scale else None),
-                    self.quant_mode, self.use_sr, self.use_4over6, self.nvfp4_bwd, self.g_cap, self.u_cap,
-                    ord_loc, k_top, (None if pre_scale else w_flat), None,
-                )
-            finally:
-                _MOE_M_FLOOR = 0
+            y_r = _FastMoEGroupedFn.apply(
+                x_r, self.gate_up_proj, self.down_proj, cnt_loc,
+                (w_flat if pre_scale else None),
+                self.quant_mode, self.use_sr, self.use_4over6, self.nvfp4_bwd, self.g_cap, self.u_cap,
+                ord_loc, k_top, (None if pre_scale else w_flat), None, t_tok * k_top,
+            )
             y_su = _EPCombineA2A.apply(
                 y_r, recv_splits, send_splits, group, self.ep_size, self.comm_quant, self.use_rht_comm, self.hidden_size
             )

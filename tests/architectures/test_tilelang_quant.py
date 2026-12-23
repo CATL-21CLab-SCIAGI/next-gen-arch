@@ -61,6 +61,34 @@ def _rel_l2(actual: torch.Tensor, expected: torch.Tensor) -> float:
     return float((diff / denom).item())
 
 
+@pytest.mark.parametrize("chunk", [32, 7])
+def test_distillation_weight_gradient_normalizes_in_fp32(monkeypatch, chunk):
+    from types import SimpleNamespace
+
+    from archlab.architectures import limite
+
+    # Exercise the CUDA head's buffer logic using the CPU reference for its fused kernel.
+    monkeypatch.setattr(limite, "_can_use_tl_distill", lambda *args, **kwargs: True)
+    generator = torch.Generator().manual_seed(628)
+    x = torch.randn(31, 16, generator=generator).bfloat16()
+    w = torch.randn(32, 16, generator=generator).bfloat16().requires_grad_()
+    labels = torch.randint(len(w), (len(x),), generator=generator)
+    mask = torch.ones_like(labels).float()
+    normalizer = 19.03125
+    model = SimpleNamespace(lm_head=SimpleNamespace(weight=w))
+    with torch.no_grad():
+        reference = torch.zeros_like(w, dtype=torch.float32)
+        for start in range(0, len(x), chunk):
+            part = slice(start, start + chunk)
+            _, _, ds = tl_fused_distill_chunk(F.linear(x[part], w), None, labels[part], mask[part])
+            reference.add_((ds.T @ x[part]).float())
+    loss, _, _ = distillation_head(
+        model, x, None, None, labels, mask, alpha=0, chunk_size=chunk, normalizer=normalizer
+    )
+    loss.backward()
+    assert torch.equal(w.grad, (reference / normalizer).bfloat16())
+
+
 def _tiny_config(
     num_layers: int = 4,
     *,
@@ -964,3 +992,26 @@ def test_quantized_eval_weight_cache_equivalence_and_invalidation():
     mlp.train()
     assert mlp.gate_up_proj._eval_cache is None
     assert mlp.down_proj._eval_cache is None
+
+
+def test_apply_student_quantization_paper_hybrid_mode():
+    from archlab.architectures.inkling2 import load_inkling2
+    from archlab.architectures.tilelang_quant import apply_student_quantization
+
+    model = load_inkling2("r1-loop", device="cpu", seed=17)
+    info = apply_student_quantization(
+        model,
+        "nvfp4-4bit",
+        fp4_tail_layers=2,
+        quantize_trunk="paper_hybrid",
+    )
+    assert info["quantize_trunk"] == "paper_hybrid"
+    assert info["dense_mode"] == "mxfp8"
+    assert info["tail_mxfp8_layers"] == [10, 11]
+    assert info["quantized_moe_blocks"] == 12
+    assert info["quantized_modules"] > 0
+    # Body MoE experts are NVFP4, tail MoE experts are MXFP8, dense projections are MXFP8.
+    assert model.model.layers[0].mlp.quant_mode == "nvfp4-4bit"
+    assert model.model.layers[10].mlp.quant_mode == "mxfp8"
+    assert model.model.layers[0].self_attn.q_proj.mode == "mxfp8"
+    assert model.model.layers[0].self_attn.o_proj.mode == "mxfp8"

@@ -1456,7 +1456,7 @@ class _DistillationHead(torch.autograd.Function):
         x = hidden.reshape(-1, shape[-1])
         tx = teacher_hidden.reshape(-1, shape[-1]) if teacher_hidden is not None else x
         labels, mask = labels.reshape(-1), mask.reshape(-1).float()
-        dx, dw = torch.empty_like(x), torch.zeros_like(weight, dtype=torch.float32)
+        dx = torch.empty_like(x)
         ce, kl = torch.zeros((), device=x.device), torch.zeros((), device=x.device)
         if len(constants) == 3:
             a, b, c = constants
@@ -1472,6 +1472,9 @@ class _DistillationHead(torch.autograd.Function):
             tx=tx,
         ):
             has_alpha = float(alpha) != 0.0
+            # A single partial product can become the FP32 normalization buffer.
+            one_chunk = len(x) <= chunk_size
+            dw = None if one_chunk else torch.zeros_like(weight, dtype=torch.float32)
             wt = weight.t()
             for start in range(0, len(x), chunk_size):
                 sl = slice(start, start + chunk_size)
@@ -1497,9 +1500,14 @@ class _DistillationHead(torch.autograd.Function):
                 ce.add_(part_ce)
                 kl.add_(part_kl)
                 dx[sl] = F.linear(part_ds, wt) / normalizer
-                dw.add_((part_ds.t() @ xc).float())
+                part_dw = part_ds.t() @ xc
+                if one_chunk:
+                    dw = part_dw.float()
+                else:
+                    dw.add_(part_dw)
             dw.div_(normalizer)
         else:
+            dw = torch.zeros_like(weight, dtype=torch.float32)
             chunk = _get_compiled_head_fns(compile_backend)[0] if compile_backend else _head_chunk
             for start in range(0, len(x), chunk_size):
                 sl = slice(start, start + chunk_size)

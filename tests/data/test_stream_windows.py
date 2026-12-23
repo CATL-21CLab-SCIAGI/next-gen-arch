@@ -54,7 +54,7 @@ def test_manifest_stream_windows_and_eot_mask(tmp_path: Path) -> None:
         "dataset": "synthetic/dolma3-test",
         "eot_token_id": 50256,
         "splits": {
-            "train": {"start_token": 0, "input_tokens": 96, "supervised_tokens": 95, "files": [tr_spec]},
+            "train": {"start_token": 0, "input_tokens": 91, "supervised_tokens": 90, "files": [tr_spec]},
             "valid": {"start_token": 0, "input_tokens": 48, "supervised_tokens": 47, "files": [val_spec]},
         },
     }
@@ -70,6 +70,23 @@ def test_manifest_stream_windows_and_eot_mask(tmp_path: Path) -> None:
     assert x.shape == (2, 16) and y.shape == (2, 16) and mask.shape == (2, 16)
     assert float(mask[0, 11].item()) == 0.0  # position 12 in lookahead is EOT
     assert tr.receipt()["dataset"] == "synthetic/dolma3-test"
+
+    sequential = open_windows(mpath, "train", sequence=16, seed=0)
+    x, y, mask, packed = sequential.packed_batch([0, 5, 6], torch.device("cpu"))
+    assert packed["doc_id"][0].tolist() == [0] * 5 + [1] * 11
+    assert packed["position_ids"][0].tolist() == [*range(5), *range(11)]
+    assert y[0, 4].item() == 50256 and mask[0, 4].item() == 0
+    assert x[0, 5].item() == 50256 and mask[0, 5].item() == 1
+    assert packed["input_validity"].sum(dim=1).tolist() == [16, 11, 0]
+    assert mask.sum(dim=1).tolist() == [15, 11, 0]
+    assert y[1, 10].item() == 91  # Keep the final real lookahead token.
+    assert x[1, 11:].tolist() == [50256] * 5  # The lookahead never becomes an input.
+    assert packed["position_ids"][1, 11:].tolist() == list(range(5))
+    assert packed["position_ids"][2].tolist() == list(range(16))
+    assert not (x[2] != 50256).any()
+    assert sequential.packed_batch([5], torch.device("cpu"))[1][0, 10].item() == 91
+    assert sequential.packed_batch([0], torch.device("cpu"))[3]["input_validity"] is None
+    assert torch.equal(sequential.batch([6], torch.device("cpu"))[0][0], x[0])  # Cyclic callers retain wrapping.
 
     # Reject shard overlap cleanly.
     with pytest.raises(ValueError):

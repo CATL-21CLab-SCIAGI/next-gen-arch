@@ -1,0 +1,26 @@
+{
+  "name": "inkling-mini-navigation-masked-grpo-20261208",
+  "cohort_sha256": "0134e7d6f8ca5f77d396aaac66a9bb836c10f9184796e651a5cb5765a58dcd8d",
+  "dataset_sha256": "7a79f744f310b281df2533cc65f764de8f14cdea070bd7cc2ab98bc8c433e33e",
+  "init": "inkling-mini-navigation-exact-grpo-20261208/exact/checkpoint-32/adapter.safetensors",
+  "initial_adapter_sha256": "2e864e8ba95da8268f17998565329975e1af5abe3bdffc41784f9e40a38ff1b5",
+  "seeds": [
+    871,
+    872
+  ],
+  "pilot_updates": 8,
+  "updates": 256,
+  "group_size": 8,
+  "epsilon": 0.2,
+  "temperature": 1.0,
+  "learning_rate": 0.0002,
+  "grad_clip": 1.0,
+  "move_limit": 32,
+  "initialization": "Fresh AdamW with zero weight decay; rank-8 output adapter only. Fixed control never updates. Both policies share native frozen features and the same eight independent uniform tapes per board.",
+  "sampling": "Draw each step from native four-direction logits renormalized on adjacent previously unvisited cells, with 20% uniform exploration on available moves. Stop at goal, dead end or 32 moves. Score one only on a legal shortest route. Log all stochastic returns, reached-goal and partial rewards separately. Both seeds use distinct 256-layout train sets at distances 4 to 8. No teacher routes or progress rewards in GRPO.",
+  "admission": "At eight boards per seed require >=1 sampled full success, >=2 within-board mixed binary groups, >=2 nonzero finite preclip gradient norms, no nonzero gradient on homogeneous groups, both low-rank tensors changed. Preserve all seeds and stop both if either fails.",
+  "pilot": "24 disjoint new navigation boards (8 each at distances 4, 5\u20136, 7\u20138), eight fresh workplace and eight reused formal. Each seed needs >=2 net additional sampled shortest completions across the matched 192 trajectories, >=1 independently improved navigation board, no net losses in greedy masked shortest routes, free-response exact solves, workplace or formal. Compare policy on identical image+template and separate fixed evaluation seed; record exact paired gains and losses including fresh free-response navigation at the 512-token cap. Only passing both seeds admits continuation. Stop otherwise.",
+  "final": "At 256 evaluate the separately frozen 36-navigation,8-workplace,8-formal panel under same criteria; record results even if regressions. No further wave or promotion under this contract.",
+  "resume": "Check both optimizer and adapter checksum readback for each block of eight updates. Preserve incomplete attempts and journal checksums. Inputs and outputs use configured verified OSS, native state features on node-local scratch. Same allocation only, hard allocation deadline.",
+  "supplement_sha256": "fd97bf8ad59b1f17743d2b0eb1d4f3304428005eeeb49f36a8c1b8183cfbd2ef"
+}

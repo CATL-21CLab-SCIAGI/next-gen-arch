@@ -100,7 +100,7 @@ execution:
   recipe: recipes/sft/limite_teacher_preludes.yaml with per-run overrides
   data_parallel: 8
   hardware: NVIDIA B300
-  nodes: [dlc-fcq-transplant, dlc-fcq-embryo]
+  topology: 2x 8-GPU B300 nodes
   restart: an interrupted run restarts from its parent (bootstrap admits no resume)
 amendments:
   - date: 2026-11-01

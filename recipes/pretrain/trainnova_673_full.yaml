@@ -1,0 +1,26 @@
+experiment: trainnova-673-full
+issue: https://github.com/luxinyayaya/TrainNova/issues/673
+reference: trainnova_540_higher_order.yaml
+# Inherit the scientific settings from the screening recipe except below.
+arms:
+  triadic:
+    variant: kda-rc-triadic
+    state: [2, 64, 64]
+    address: factorized
+  direct128:
+    variant: kda-rc-direct128
+    state: [1, 128, 64]
+    address: freely_projected
+    decay: two_64_channel_blocks
+    implementation: TileLang KDA with zero-padded value channels
+training:
+  seeds: [1234, 2345, 3456, 4567]
+  gpu_per_run: 1
+  parallel_runs: 8
+  microbatch: 16
+  accumulation: 16
+  steps: 1908
+  stop_after: null
+  eval_every: 191
+  eval_batches: 0
+  save_final_checkpoint: true

@@ -1,0 +1,21 @@
+{
+  "name": "inkling-mini-workplace-ratio-wave-20261209",
+  "parent": "Inkling-2-Mini",
+  "parent_weight_sha256": "65e60f51aa1284d4fb022584908c315270334d991828bb774af60584523539d1",
+  "tool": "workplace_tool_action",
+  "data": "inkling-mini-visual-formal-actions-v2",
+  "prefit": "Nine published training situations with observed failed full JSON calls. Six have observed complete submitted successes. Three repaired gold strings are explicitly supervised. Force the complete sequence in native single-stream generation, store its hidden states and log probabilities, then fit a rank-eight complete-sequence contrast. Cross-fit by situation and require independent raw free-action transfer. This stage is supervised.",
+  "on_policy": {
+    "verl_revision": "a2ad9f6160b03ff2d47e59832bfb6b289f37c917",
+    "entry": "archlab.training.inkling_rl.workplace_rollout",
+    "loss": "Pinned verl outcome GRPO, vanilla clipped surrogate, seq-mean-token-mean",
+    "policy_updates": "Use exact upstream per-token derivatives on actual sampled traces. Project the complete-vocabulary ascent to rank eight, add it to the current head, truncate to rank eight and accept only a real KL-bounded improvement of the pinned surrogate.",
+    "temperature": 0.85,
+    "max_new_tokens": 192,
+    "gate": "Eight requested groups per seed, each with eight fresh independent native responses and same-tape immutable control. Stop after four successive groups without an accepted update. At least two true mixed gradients accepted under observed step KL between 0.0005 and 0.015 and cumulative reference KL at most 0.12. All rewards are terminated exact JSON tool calls.",
+    "seeds": [1301, 1302],
+    "trusted_tool_only": true
+  },
+  "transfer": "18 training-split situations independent of support, prefix training, warm-start qualification and held-out scientific panels. Require actual stochastic/greedy gain before any policy is exposed to the two paired scientific panels or off-tool references.",
+  "scientific_panels": "Two independent sets of 18 paired situations. Compare both fitted seeds with immutable fixed and released controls, including complete-pair outcomes and a situation-clustered bootstrap."
+}

@@ -254,3 +254,90 @@ def test_gqa_full_rl_context_forward_and_gradients(window):
     for actual_gradient, expected_gradient in zip(actual_gradients, expected_gradients, strict=True):
         assert torch.isfinite(actual_gradient).all()
         assert relative(actual_gradient, expected_gradient) < 0.01
+
+
+@pytest.mark.parametrize("window", [1024, 0])
+def test_inkling_mini_relative_projection_gradient_contract(window):
+    from archlab.architectures.tilelang_attention import (
+        _flash_gqa_bwd_impl,
+        _flash_gqa_fwd_impl,
+        inkling2_attention,
+    )
+
+    if torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("requires the qualified SM103 kernel")
+    torch.manual_seed(3092)
+    batch, length, heads, kv_heads, width, extent = 2, 2048, 24, 8, 128, 1024
+
+    def sample(*shape, factor=1.0):
+        return (torch.randn(shape, dtype=torch.bfloat16, device="cuda") * factor).requires_grad_()
+
+    q = sample(batch, length, heads, width)
+    k = sample(batch, length, kv_heads, width)
+    v = sample(batch, length, kv_heads, width)
+    qr = sample(batch, length, heads, 16, factor=.2)
+    projection = sample(16, extent, factor=.15)
+    sink = sample(batch, length, heads)
+    dy = torch.randn_like(q)
+    args = (q, k, v, (qr, projection), sink)
+    scale = width ** -.5
+    with torch.no_grad():
+        out, lse = _flash_gqa_fwd_impl(*args, None, window, scale)
+        dq, dk, dv, (dqr, dproj), dsink = _flash_gqa_bwd_impl(*args, out, lse, dy, None, window, scale)
+    computed = inkling2_attention(q, k, v, sink, window, scale, qr=qr, rproj=projection)
+    assert torch.equal(computed, out)
+    actual = torch.autograd.grad(computed, (q, k, v, qr, projection, sink), dy)
+    for i, expected in [(0, dq), (1, dk), (2, dv), (5, dsink.to(sink.dtype))]:
+        assert torch.equal(actual[i], expected)
+    assert relative(actual[3], dqr) < .005
+    assert relative(actual[4], dproj.to(projection.dtype)) < .005
+
+
+@pytest.mark.parametrize("window,heads,kv_heads,extent,use_doc", [
+    (512, 12, 4, 512, False),
+    (0, 12, 4, 512, False),
+    (512, 12, 4, 512, True),
+])
+def test_inkling2_generalized_dense_rel_grad_parity(window, heads, kv_heads, extent, use_doc):
+    from archlab.architectures.tilelang_attention import _ink2_attn_ref_fwd, inkling2_attention
+
+    if torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("requires the qualified SM103 kernel")
+    torch.manual_seed(4211)
+    batch, length, width = 2, 2048, 128
+
+    def sample(*shape, factor=1.0):
+        return (torch.randn(shape, dtype=torch.bfloat16, device="cuda") * factor).requires_grad_()
+
+    q = sample(batch, length, heads, width)
+    k = sample(batch, length, kv_heads, width)
+    v = sample(batch, length, kv_heads, width)
+    qr = sample(batch, length, heads, 16, factor=0.2)
+    projection = sample(16, extent, factor=0.15)
+    sink = sample(batch, length, heads)
+    doc_id = (torch.arange(length, device="cuda", dtype=torch.int32)[None].expand(batch, -1) // 317) if use_doc else None
+    scale = width**-0.5
+    out = inkling2_attention(q, k, v, sink, window, scale, qr=qr, rproj=projection, doc_id=doc_id)
+    dy = torch.randn_like(out)
+    grads = torch.autograd.grad(out, (q, k, v, qr, projection, sink), dy)
+
+    # Slice exact FP32 reference check on prefix window to verify dense_rel_grad accuracy quickly.
+    ref_out, _ = _ink2_attn_ref_fwd(
+        q[:, :512].detach().float(), k[:, :512].detach().float(), v[:, :512].detach().float(),
+        (qr[:, :512].detach().float() @ projection.detach().float()).transpose(1, 2),
+        sink[:, :512].detach().float(), window, scale,
+        doc_id=(doc_id[:, :512] if doc_id is not None else None),
+    )
+    assert relative(out[:, :512], ref_out) < 0.01
+    for g in grads:
+        assert torch.isfinite(g).all()
+    from archlab.architectures.tilelang_attention import _flash_gqa_bwd_impl, _flash_gqa_fwd_impl
+
+    with torch.no_grad():
+        o2, lse2 = _flash_gqa_fwd_impl(q, k, v, (qr, projection), sink, doc_id, window, scale)
+        dq0, _dk0, _dv0, (dqr0, dpr0), _ds0 = _flash_gqa_bwd_impl(
+            q, k, v, (qr, projection), sink, o2, lse2, dy, doc_id, window, scale, dense_rel_grad=False
+        )
+    assert relative(grads[0], dq0) < 0.005
+    assert relative(grads[3], dqr0) < 0.01
+    assert relative(grads[4], dpr0.to(projection.dtype)) < 0.01

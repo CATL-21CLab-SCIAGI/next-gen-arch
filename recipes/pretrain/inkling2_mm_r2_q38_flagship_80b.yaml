@@ -1,0 +1,66 @@
+# Portable experiment contract: Inkling-2-MM-Loop 5.11B Flagship 80.5B-Token NVFP4+MXFP8 Pretrain
+experiment: inkling2-mm-r2-q38-flagship-80b
+backend:
+  compute: tilelang-0.1.15
+  compile_backend: aot_eager
+  hardware: 4x NVIDIA B300 (NVML L20D, 275040 MiB HBM3e)
+dataset:
+  text_preset: qwen38-383b
+  mm_data: /mnt/oss/evergreen/arch/datasets/inkling2-mm-q38-v1
+  mm_ratio: 0.0625
+  mm_stage2_ratio: 0.125
+  stage2_start_frac: 0.80
+  tokenizer: /mnt/oss/models/Qwen3.8-27B
+  vocab_size: 248320
+  eos_token_id: 248044
+  image_pad_id: 248056
+  sequence: 2048
+  doc_mask: true
+model:
+  arch: inkling2_mm
+  preset: mm-r2-q38
+  vision_preset: vit-base-12l
+  variant: normal
+  precision: nvfp4-4bit
+  quantize_trunk: moe_only
+  fp4_tail_layers: 3
+  use_mtp: false
+  mtp_loss_weight: 0.0
+  modality_router_sep: true
+  router_gamma: 1.0e-3
+  ep: false
+  zero1: true
+  comm_quant: false
+  gradient_checkpointing: false
+  compensation_parameters: 0
+training:
+  world_size: 4
+  microbatch: 16
+  accumulation: 16
+  global_batch_tokens: 2097152
+  steps: 38400
+  token_budget: 80530636800
+  leg_targets: [2400, 4800, 9600, 14400, 19200, 24000, 28800, 33600, 38400]
+  optimizer: headwise_muon
+  muon_ns_dtype: bf16
+  muon_experts: true
+  lr: 3.0e-4
+  muon_lr: 5.0e-3
+  vit_lr_mult: 1.0
+  schedule: cosine
+  lr_warmup_steps: 1000
+  min_lr_ratio: 0.05
+  weight_decay: 0.1
+  grad_clip: 1.0
+  head_chunk: 8192
+  eval_every: 600
+  eval_batches: 16
+  telemetry_every: 50
+  save_every: 1200
+  keep_last: 2
+  milestone_steps: [19200, 30720, 38400]
+  seed: 42
+  data_seed: 42
+outputs:
+  output_dir: /mnt/nas/evergreen/arch/results/inkling2-mm-flagship-80b
+  checkpoint_dir: /mnt/oss/evergreen/arch/checkpoints/inkling2-mm-flagship-80b-v1

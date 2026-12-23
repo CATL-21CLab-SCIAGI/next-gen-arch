@@ -1,0 +1,110 @@
+experiment_name: inkling2-mini-wave4-frontier-cispo
+parent_campaign: inkling-2-mini-wave3-formal-20261220
+parent_checkpoint: /mnt/oss/evergreen/arch/checkpoints/inkling-2-mini-wave3-formal-20261220/promoted_hf
+
+hardware:
+  gpus: 4x NVIDIA B300 (275 GiB HBM, NVML label L20D)
+  master_ports: [29760, 29779]
+
+lean_runtime:
+  version: "4.36.0"
+  binary_sha256: "db7f559d05795e7af52e42bc966c90240a39dcb9712161c54c97afa546e20c00"
+  lean_reward_py_sha256: "e78d67dad21b8f5b044f2889bce3d584f1a8da9673a70652e768f815f88ec752"
+  lean_bin: /tmp/archlab-lean-4.36.0/toolchain/bin/lean
+  lean_paperlib: /tmp/archlab-lean-4.36.0/paperlib
+
+datasets:
+  rlvr_dir: /mnt/oss/evergreen/arch/datasets/inkling-2-mini-math-mm-tools-rlvr-v2
+  formal_hard_candidates: /mnt/oss/evergreen/arch/datasets/inkling-2-mini-formal-papers-rlvr-v2/rl_hard_train_candidates.jsonl
+  formal_eval_dir: /mnt/oss/evergreen/arch/datasets/inkling-2-mini-formal-papers-rlvr-v2
+  wave2_cal_active: /mnt/oss/evergreen/arch/checkpoints/inkling-2-mini-wave2-20261218/rl_cal/calibrated_active_prompts.jsonl
+  wave3_cal_active: /mnt/oss/evergreen/arch/checkpoints/inkling-2-mini-wave3-formal-20261220/rl_cal_v2/calibrated_active_prompts.jsonl
+  candidate_pool_size_target: 1480
+
+reward_shaping:
+  truncated: 0.0
+  docmatix_qa_v2: "0.55 * max(f1, key_recall * (0.60 if not numeric_ok else 1.0) * (0.40 if not length_ok else 1.0))"
+  function_call: "tool_args_mismatch -> 0.30 + 0.25 * arg_match_ratio; tool_name_mismatch -> 0.12; count/schema/json -> 0.0"
+  visual_arc_grid: "grid_value_mismatch -> 0.55 * cell_accuracy; grid_shape_mismatch -> 0.05; parse_fail -> 0.0"
+  formal_lean: "strict_unwrapped -> 1.0; kernel_extracted -> 0.85; open_goals_min2_unique -> 0.20; open_goals/rejected -> 0.05"
+
+rollout_budgets:
+  max_seq_len: 8192
+  concise_max_new_tokens: 1536   # docmatix_qa, function_call
+  max_new_tokens: 2560           # formal_lean, math_tir, chart_visual_math
+  deep_max_new_tokens: 5120      # math (Polaris/Nemomath), visual_arc_grid (auto-capped at 128 slots)
+  workplace_max_tool_turns: 6
+  workplace_turn_max_new_tokens: 1280
+  docmatix_grader: v2
+
+calibration:
+  group_size: 8
+  rollout_batch_size: 256
+  temperature: 0.9
+  top_p: 0.95
+  curriculum_shares:
+    math: 0.30
+    multimodal: 0.30
+    tool_use: 0.25
+    formal_papers: 0.15
+  interleave_block_counts:
+    math: 6
+    multimodal: 6
+    tool_use: 5
+    formal_papers: 3
+  min_total_active: 80
+  min_domain_active:
+    math: 15
+    multimodal: 15
+    tool_use: 15
+    visual_arc_grid: 5
+  supplement_formal_if_lt: 10
+  seed: 20261221
+
+cispo:
+  algorithm: verl.trainer.ppo.core_algos.compute_policy_loss_cispo
+  loss_agg_mode: token-mean
+  total_updates: 48
+  save_every: 16
+  lr: 2.0e-6
+  vit_lr_mult: 0.5
+  freeze_vision_tower: false
+  freeze_structural_loops: true
+  weight_decay: 0.01
+  grad_clip: 1.0
+  group_size: 8
+  prompts_per_update: 32
+  rollout_batch_size: 128
+  efficiency_bonus: 0.08
+  clip_ratio_low: 0.2
+  clip_ratio_high: 0.28
+  temperature: 0.9
+  top_p: 0.95
+  seed: 20261221
+
+evaluation_and_selection:
+  suite: repaired_ladder_v2_2929_plus_formal_139
+  total_items: 3068
+  fast_gate_checkpoints: [upd_0016, upd_0032, upd_0048]
+  veto_vs_wave3_parent:
+    max_strict_retention_drop: 0.025
+    max_formal_drop: 0.015
+    max_repetition_loop_rate: 0.045
+  selection_score: "0.70 * target_3domain_macro + 0.15 * formal_papers_macro + 0.15 * retention_macro"
+  promotion_gate:
+    require_target_3domain_gain_over_parent: true
+    require_non_vetoed: true
+    promoted_path: /mnt/oss/evergreen/arch/checkpoints/inkling-2-mini-wave4-frontier-20261221/promoted_hf
+
+post_rl_warp_interpolation:
+  method: fp32_accumulated_linear_weight_interpolation
+  scratch_dir: /tmp/wave4_warp_scratch
+  candidates:
+    warp_a35_u16:
+      wave3_promoted_hf: 0.65
+      wave4_upd_0016: 0.35
+    warp_soup_55w3_25u16_20u32:
+      wave3_promoted_hf: 0.55
+      wave4_upd_0016: 0.25
+      wave4_upd_0032: 0.20
+  evaluation_and_promotion_gate: identical_to_evaluation_and_selection

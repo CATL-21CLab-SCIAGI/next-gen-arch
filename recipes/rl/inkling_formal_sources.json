@@ -1,0 +1,163 @@
+{
+  "abel": {
+    "artifacts": {
+      "LICENSE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "PaperLib/Analysis/SpecialFunctions/AbelIteration/Basic.lean": "e383b8f2158e4fcca4be63dee3222e4d497710efa663485f74e1a73e95136795"
+    },
+    "authors": [
+      "The PaperLib contributors"
+    ],
+    "commit": "91adefe6461210c45db016e24d90cbff62062886",
+    "lean_source": "PaperLib/Analysis/SpecialFunctions/AbelIteration/Basic.lean",
+    "license": "Apache-2.0",
+    "license_path": "LICENSE",
+    "repository": "google-deepmind/formal-papers",
+    "source_kind": "licensed PaperLib development",
+    "split": "train",
+    "title": "Abel conjugacy and fractional iterates",
+    "work_url": "https://github.com/google-deepmind/formal-papers/blob/91adefe6461210c45db016e24d90cbff62062886/PaperLib/Analysis/SpecialFunctions/AbelIteration/Basic.lean"
+  },
+  "auric": {
+    "artifacts": {
+      "1902/journals/auric-propriete-determinants-1902/LICENSE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "1902/journals/auric-propriete-determinants-1902/Papers/auric_propriete_determinants_1902/Main.lean": "cdd6c018d963595f7bc3f57d1b2537d0a2ca9eb5cbf12b22c6ada6240c2b6328",
+      "1902/journals/auric-propriete-determinants-1902/formalization.yaml": "f6ea389bfe2834f1f0366c0ff2d13cbd1efd78cbc73364c431d883b941597ac5"
+    },
+    "authors": [
+      "A. Auric"
+    ],
+    "commit": "29b8066bf369c7165d6a63e8766df1780a225ced",
+    "historical_work_license": "LicenseRef-PublicDomain",
+    "lean_source": "1902/journals/auric-propriete-determinants-1902/Papers/auric_propriete_determinants_1902/Main.lean",
+    "license": "Apache-2.0",
+    "license_path": "1902/journals/auric-propriete-determinants-1902/LICENSE",
+    "reported_project_axioms": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "repository": "google-deepmind/formal-papers-1900s",
+    "source_kind": "standalone Lean formalization",
+    "split": "validation",
+    "title": "Sur une propriété très générale des déterminants",
+    "work_url": "https://doi.org/10.24033/bsmf.670"
+  },
+  "euclid": {
+    "artifacts": {
+      "bce300/books/euclid-elements-ix-20/LICENSE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "bce300/books/euclid-elements-ix-20/Papers/euclid_elements_ix_20/Main.lean": "9d16700b40c1db5679075e86303dbd9508f3ee0cf89593d2b4b2e1015d8c5fc4",
+      "bce300/books/euclid-elements-ix-20/formalization.yaml": "3ec77a0479d0e779c449e3874e2fce8e3bad39fb9e8fa393bf02d9e5fb8a5e41"
+    },
+    "authors": [
+      "Euclid"
+    ],
+    "commit": "70c4fe221e5936c65c13b730ff1c67ae245c5d7b",
+    "historical_work_license": "LicenseRef-PublicDomain",
+    "lean_source": "bce300/books/euclid-elements-ix-20/Papers/euclid_elements_ix_20/Main.lean",
+    "license": "Apache-2.0",
+    "license_path": "bce300/books/euclid-elements-ix-20/LICENSE",
+    "reported_project_axioms": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "repository": "google-deepmind/formal-papers-pre1500",
+    "source_kind": "standalone Lean formalization",
+    "split": "train",
+    "title": "Elements, Book IX, Proposition 20 (Infinitude of Prime Numbers)",
+    "work_url": "https://www.claymath.org/library/historical/euclid/files/elem.9.20.html"
+  },
+  "four-color": {
+    "artifacts": {
+      "LICENSE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "PaperLib/Combinatorics/StructuralDecomposition/FourColor.lean": "21d198681289f5ce5079387878adc459ce81fc638a19070105a648ecb66f3175"
+    },
+    "authors": [
+      "The PaperLib contributors"
+    ],
+    "commit": "91adefe6461210c45db016e24d90cbff62062886",
+    "lean_source": "PaperLib/Combinatorics/StructuralDecomposition/FourColor.lean",
+    "license": "Apache-2.0",
+    "license_path": "LICENSE",
+    "repository": "google-deepmind/formal-papers",
+    "source_kind": "licensed PaperLib development",
+    "split": "validation",
+    "title": "Four Color Theorem and structural decomposition",
+    "work_url": "https://github.com/google-deepmind/formal-papers/blob/91adefe6461210c45db016e24d90cbff62062886/PaperLib/Combinatorics/StructuralDecomposition/FourColor.lean"
+  },
+  "galois": {
+    "artifacts": {
+      "1828/journals/galois-fractions-continues-1828/LICENSE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "1828/journals/galois-fractions-continues-1828/Papers/galois_fractions_continues_1828/Main.lean": "2b7bb75ecfe41f47939debf1599ca46753bd9e159190f0d58d7fafd02d811146",
+      "1828/journals/galois-fractions-continues-1828/formalization.yaml": "40ef0c6041f483fecf89f5f9762a23553f5037cccbe4c0d8d2c3344695cb4592"
+    },
+    "authors": [
+      "Évariste Galois"
+    ],
+    "commit": "d139ab7dec1402f787ee756f42f5fd160bf2821f",
+    "historical_work_license": "LicenseRef-PublicDomain",
+    "lean_source": "1828/journals/galois-fractions-continues-1828/Papers/galois_fractions_continues_1828/Main.lean",
+    "license": "Apache-2.0",
+    "license_path": "1828/journals/galois-fractions-continues-1828/LICENSE",
+    "reported_project_axioms": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "repository": "google-deepmind/formal-papers-1800s",
+    "source_kind": "standalone Lean formalization",
+    "split": "train",
+    "title": "Démonstration d'un théorème sur les fractions continues périodiques",
+    "work_url": "https://www.numdam.org/item/AMPA_1828-1829__19__294_0/"
+  },
+  "laisant": {
+    "artifacts": {
+      "1903/journals/laisant-probleme-interpolation-1903/LICENSE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "1903/journals/laisant-probleme-interpolation-1903/Papers/laisant_probleme_interpolation_1903/Main.lean": "6e9b91f393eec150c6d9f174c1e8aab06e8554b6c69ae81f2ac8879df18e18aa",
+      "1903/journals/laisant-probleme-interpolation-1903/formalization.yaml": "efc328f115fcf208bc487132ecdc143970a080e3244bb059971f5f60b0b491b5"
+    },
+    "authors": [
+      "Charles-Ange Laisant"
+    ],
+    "commit": "29b8066bf369c7165d6a63e8766df1780a225ced",
+    "historical_work_license": "LicenseRef-PublicDomain",
+    "lean_source": "1903/journals/laisant-probleme-interpolation-1903/Papers/laisant_probleme_interpolation_1903/Main.lean",
+    "license": "Apache-2.0",
+    "license_path": "1903/journals/laisant-probleme-interpolation-1903/LICENSE",
+    "reported_project_axioms": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "repository": "google-deepmind/formal-papers-1900s",
+    "source_kind": "standalone Lean formalization",
+    "split": "train",
+    "title": "Note sur un problème d’interpolation",
+    "work_url": "https://doi.org/10.24033/bsmf.685"
+  },
+  "wilson": {
+    "artifacts": {
+      "1771/journals/lagrange-wilson-theorem-1771/LICENSE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "1771/journals/lagrange-wilson-theorem-1771/Papers/lagrange_wilson_theorem_1771/Main.lean": "03be0dcfa63754ba5715c15b44138f46c68512c52de446f4ce7f396490a81cb5",
+      "1771/journals/lagrange-wilson-theorem-1771/formalization.yaml": "d0909dc90005e442afa1b2031cd18d7218e1a0b819d05d190f2e6c8fbadd0d74"
+    },
+    "authors": [
+      "Joseph-Louis Lagrange"
+    ],
+    "commit": "8633ae193d8596839c546db2c7aeda24b34d6c1e",
+    "historical_work_license": "LicenseRef-PublicDomain",
+    "lean_source": "1771/journals/lagrange-wilson-theorem-1771/Papers/lagrange_wilson_theorem_1771/Main.lean",
+    "license": "Apache-2.0",
+    "license_path": "1771/journals/lagrange-wilson-theorem-1771/LICENSE",
+    "reported_project_axioms": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "repository": "google-deepmind/formal-papers-1700s",
+    "source_kind": "standalone Lean formalization",
+    "split": "validation",
+    "title": "Démonstration d’un Théorème nouveau concernant les nombres premiers",
+    "work_url": "https://fr.wikisource.org/wiki/M%C3%A9moires_extraits_des_recueils_de_l%E2%80%99Acad%C3%A9mie_royale_de_Berlin/D%C3%A9monstration_d%E2%80%99un_Th%C3%A9or%C3%A8me_nouveau_concernant_les_nombres_premiers"
+  }
+}

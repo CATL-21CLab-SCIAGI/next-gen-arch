@@ -2,6 +2,7 @@
 
 import math
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 
 import torch
 import torch.nn as nn
@@ -37,7 +38,19 @@ from archlab.architectures.components import (
     tl_weighted_qk_norm_rope,
 )
 from archlab.architectures.tilelang_attention import tilelang_attention
+from archlab.architectures.tilelang_delta import tilelang_kda_attention
 from archlab.architectures.tilelang_ops import tl_scaled_add
+
+if TYPE_CHECKING:
+    from archlab.architectures.read_calibrated import ReadCalibratedKDA
+
+READ_CALIBRATED_VARIANTS = {
+    "kda-rc": (),
+    "kda-rc-simplicial": ("simplicial",),
+    "kda-rc-triadic": ("triadic",),
+    "kda-rc-direct128": ("direct128",),
+    "kda-rc-simplicial-triadic": ("simplicial", "triadic"),
+}
 
 # ---------------------------------------------------------------------------
 # LoopedSparseMoe (presets 111-a/b, 222-a/b, 333-a/b)
@@ -114,6 +127,7 @@ class LoopedSparseMoeConfig:
             visit_gain_gate="none",
             visit_gain_initial_scale=1.0,
             middle_branch_scale=1.0,
+            reference_numerics=False,
             input_injection="none",
             matrix_stream="none",
             matrix_slots=24,
@@ -125,12 +139,18 @@ class LoopedSparseMoeConfig:
             simplicial_kernel="key_owned",
             triadic_feature_dim=4,
             loop_simp_mode="shared",
+            rc_first_history_window=4096,
+            rc_repeat_history_window=64,
             tie_word_embeddings=True,
             use_cache=False,
         )
         for k, v in overrides.items():
             if v is not None:
                 base[k] = v
+        if base["attn_variant"] in READ_CALIBRATED_VARIANTS and (
+            preset != "111-b" or base["reading"] != "local" or base["matrix_stream"] != "none"
+        ):
+            raise ValueError("Read-Calibrated KDA requires the 111-b local-read layout without MatrixStream")
         for k, v in base.items():
             setattr(self, k, v)
         self.head_dim = int(self.kv_channels)
@@ -147,9 +167,32 @@ class LoopedSparseMoeAttention(nn.Module):
         self.groups = int(config.num_query_groups)
         self.dim = int(config.kv_channels)
         h = int(config.hidden_size)
-        self.qkv = nn.Linear(h, (self.heads + 2 * self.groups) * self.dim, bias=False)
+        rc_variant = config.attn_variant in READ_CALIBRATED_VARIANTS
+        self.rc_branches = READ_CALIBRATED_VARIANTS.get(config.attn_variant, ()) if can_local else ()
+        self.rc_kda = None
+        if rc_variant and can_local:
+            from archlab.architectures.read_calibrated import ReadCalibratedKDA
+
+            self.rc_kda = ReadCalibratedKDA(
+                h,
+                first_history_window=config.rc_first_history_window,
+                repeat_history_window=config.rc_repeat_history_window,
+                eps=config.layernorm_epsilon,
+            )
+            if not self.rc_branches:
+                return
+            self.rc_gains = nn.ParameterDict({name: nn.Parameter(torch.zeros(())) for name in self.rc_branches})
+            self.rc_simplicial_window = int(config.local_window)
+        self.direct128 = "direct128" in self.rc_branches
+        address_dim = self.dim * (2 if self.direct128 else 1)
+        self.qkv = nn.Linear(h, (self.heads + self.groups) * address_dim + self.groups * self.dim, bias=False)
+        if self.direct128:
+            self.triadic_decay = nn.Linear(h, 2 * self.groups, bias=False)
+            self.triadic_beta = nn.Linear(h, self.groups, bias=False)
+            self.triadic_A_log = nn.Parameter(torch.zeros(self.groups, 2))
+            self.triadic_dt_bias = nn.Parameter(torch.full((self.groups, 2), -2.0))
         self.proj = nn.Linear(self.heads * self.dim, h, bias=False)
-        self.variant = str(config.attn_variant)
+        self.variant = "normal" if rc_variant else str(config.attn_variant)
         self.scope = str(config.attn_scope)
         self.short_window = int(config.short_window)
         self.simplicial_kernel = str(config.simplicial_kernel)
@@ -157,8 +200,8 @@ class LoopedSparseMoeAttention(nn.Module):
         self.scale = self.dim**-0.5
         gs, gt = _higher_attn_flags(self.variant, self.scope, False)
         ls, lt = _higher_attn_flags(self.variant, self.scope, True)
-        want_simp = (can_global and gs) or (can_local and ls)
-        want_tri = (can_global and gt) or (can_local and lt)
+        want_simp = "simplicial" in self.rc_branches or (can_global and gs) or (can_local and ls)
+        want_tri = "triadic" in self.rc_branches or (can_global and gt) or (can_local and lt)
         if want_simp:
             if can_local and self.loop_simp_mode == "per_visit" and int(config.middle_visits) > 1:
                 self.short_kv_proj_visits = nn.ModuleList(
@@ -166,7 +209,7 @@ class LoopedSparseMoeAttention(nn.Module):
                 )
             else:
                 self.short_kv_proj = nn.Linear(h, 2 * self.groups * self.dim, bias=False)
-        elif want_tri:
+        if want_tri and (not want_simp or self.rc_kda is not None):
             init_triadic_branches(self, h, self.heads, self.groups, int(config.triadic_feature_dim))
 
     def forward(
@@ -182,6 +225,32 @@ class LoopedSparseMoeAttention(nn.Module):
     ) -> torch.Tensor:
         b, s, _ = seen.shape
         dtype = seen.dtype
+        read_calibrated = self.rc_kda(seen, doc_id, visit_idx=visit_idx) if self.rc_kda is not None else None
+        if read_calibrated is not None and not self.rc_branches:
+            return read_calibrated
+        if self.direct128:
+            q, k, v = self.qkv(seen).split(
+                (2 * self.heads * self.dim, 2 * self.groups * self.dim, self.groups * self.dim), dim=-1,
+            )
+            q = q.reshape(b, s, 2 * self.heads, self.dim)
+            k = k.reshape(b, s, 2 * self.groups, self.dim)
+            v = v.reshape(b, s, self.groups, self.dim)
+            q, k = apply_rope_qk(q, k, cos, sin)
+            q = F.normalize(q.reshape(b, s, self.heads, 2 * self.dim).float(), dim=-1).to(dtype)
+            k = F.normalize(k.reshape(b, s, self.groups, 2 * self.dim).float(), dim=-1).to(dtype)
+            decay = -self.triadic_A_log.float().exp() * F.softplus(
+                self.triadic_decay(seen).float().reshape(b, s, self.groups, 2) + self.triadic_dt_bias.float()
+            )
+            beta = self.triadic_beta(seen).float().sigmoid()
+            # The KDA kernel requires equal key and value widths. The extra
+            # value channels stay zero and are discarded before projection.
+            branch = tilelang_kda_attention(
+                q, k, F.pad(v, (0, self.dim)), decay.repeat_interleave(self.dim, dim=-1),
+                beta, scale=self.scale, doc_id=doc_id, normalize_qk=False,
+            )[..., :self.dim]
+            return read_calibrated + self.proj(tl_scaled_add(
+                None, branch.contiguous(), self.rc_gains["direct128"].tanh(),
+            ).reshape(b, s, -1))
         if (
             loom is None
             and seen.is_cuda
@@ -202,6 +271,18 @@ class LoopedSparseMoeAttention(nn.Module):
                 q, k, v = loom.project(q, k, v)
             q, k = apply_rope_qk(q, k, cos, sin)
             v = v.contiguous()
+        if read_calibrated is not None:
+            higher_order = None
+            for kind in self.rc_branches:
+                if kind == "simplicial":
+                    branch = forward_simplicial_branch(
+                        seen, q, k, v, self.short_kv_proj, self.groups, self.dim, self.short_window,
+                        min(s, self.rc_simplicial_window), self.scale, self.simplicial_kernel, doc_id=doc_id,
+                    )
+                else:
+                    branch = forward_triadic_branch(self, seen, q, k, v, self.scale, doc_id=doc_id)
+                higher_order = tl_scaled_add(higher_order, branch.to(dtype), self.rc_gains[kind].tanh())
+            return read_calibrated + self.proj(higher_order.reshape(b, s, -1))
         is_local = window is not None
         long_w = int(window) if is_local else s
         use_simp, use_tri = _higher_attn_flags(self.variant, self.scope, is_local)
@@ -241,6 +322,7 @@ class LoopedSparseMoeBlock(nn.Module):
         self.input_norm = RMSNorm(h, eps)
         self.self_attn = LoopedSparseMoeAttention(config, can_global=can_global, can_local=can_local)
         self.ffn_norm = RMSNorm(h, eps)
+        self.reference_numerics = config.reference_numerics
         swiglu_fp32 = str(config.swiglu_intermediate) == "fp32"
         if count is None:
             self.mlp = SwiGLUMlp(h, int(config.ffn_hidden_size), swiglu_fp32=swiglu_fp32, use_gate_up_names=False)
@@ -271,6 +353,7 @@ class LoopedSparseMoeBlock(nn.Module):
         matrix=None,
         visit_idx: int = 0,
         aux_accum=None,
+        input_validity: torch.Tensor | None = None,
     ) -> torch.Tensor:
         gating = gains[2] if (gains is not None and len(gains) > 2) else None
         gate = RMSTokenGate.apply(hidden, gating[0], gating[2]) if gating is not None else None
@@ -281,14 +364,18 @@ class LoopedSparseMoeBlock(nn.Module):
         )
         attended = hidden + branch
         if gains is not None:
-            attended = apply_visit_gain(hidden, attended, gains[0], gate)
+            attended = apply_visit_gain(hidden, attended, gains[0], gate, reference_numerics=self.reference_numerics)
         ffn_in = attended if inject is None else tl_scaled_add(attended, inject[0], inject[2])
         ffn_normed = self.ffn_norm(ffn_in).to(ffn_in.dtype)
-        mlp_out = self.mlp(ffn_normed, aux_accum=aux_accum) if isinstance(self.mlp, SparseMoeBlock) else self.mlp(ffn_normed)
+        mlp_out = (
+            self.mlp(ffn_normed, aux_accum=aux_accum, input_validity=input_validity)
+            if isinstance(self.mlp, SparseMoeBlock)
+            else self.mlp(ffn_normed)
+        )
         updated = attended + mlp_out
         if gains is not None:
             gate = RMSTokenGate.apply(attended, gating[1], gating[2]) if gating is not None else None
-            updated = apply_visit_gain(attended, updated, gains[1], gate)
+            updated = apply_visit_gain(attended, updated, gains[1], gate, reference_numerics=self.reference_numerics)
         return updated
 
 
@@ -359,7 +446,7 @@ class LoopedSparseMoeTextModel(nn.Module):
         if config.loop_weave == "edc":
             if config.reading != "local" or visits != 4 or config.input_injection != "none":
                 raise ValueError("LoopWeave EDC requires reading='local', middle_visits=4, input_injection='none'")
-            self.loopweave = LoopWeave(h, middle_groups=groups)
+            self.loopweave = LoopWeave(h, middle_groups=groups, reference_numerics=config.reference_numerics)
         self.norm = RMSNorm(h, config.layernorm_epsilon)
         self._aux_loss_sum = None
 
@@ -368,9 +455,21 @@ class LoopedSparseMoeTextModel(nn.Module):
             return (self.middle_branch_pair, self.middle_branch_pair) if self.middle_branch_pair is not None else None
         return self.visit_gains.for_visit(group, visit)
 
-    def _doc_and_pos(self, input_ids: torch.Tensor, cu_seqlens: torch.Tensor | None, position_ids: torch.Tensor | None):
+    def _doc_and_pos(
+        self,
+        input_ids: torch.Tensor,
+        cu_seqlens: torch.Tensor | None,
+        position_ids: torch.Tensor | None,
+        doc_id: torch.Tensor | None,
+    ):
         b, s = input_ids.shape
         dev = input_ids.device
+        if doc_id is not None:
+            if cu_seqlens is not None or position_ids is None:
+                raise ValueError("doc_id requires position_ids and is mutually exclusive with cu_seqlens")
+            if doc_id.shape != input_ids.shape or position_ids.shape != input_ids.shape:
+                raise ValueError("doc_id and position_ids must match input_ids shape")
+            return doc_id, position_ids
         if cu_seqlens is not None:
             idx = torch.arange(b * s, device=dev)
             doc = torch.bucketize(idx, cu_seqlens[1:].to(dev), right=True)
@@ -393,9 +492,14 @@ class LoopedSparseMoeTextModel(nn.Module):
         position_ids: torch.Tensor | None = None,
         cu_seqlens: torch.Tensor | None = None,
         loopweave_step: int | None = None,
+        *,
+        doc_id: torch.Tensor | None = None,
+        input_validity: torch.Tensor | None = None,
     ):
+        if input_validity is not None and (input_validity.shape != input_ids.shape or input_validity.dtype != torch.bool):
+            raise ValueError("input_validity must be boolean and match input_ids shape")
         hidden = self.embed_tokens(input_ids)
-        doc_id, pos_ids = self._doc_and_pos(input_ids, cu_seqlens, position_ids)
+        doc_id, pos_ids = self._doc_and_pos(input_ids, cu_seqlens, position_ids, doc_id)
         t = pos_ids.to(torch.float32)
         freqs = t.unsqueeze(-1) * self.rotary.inv_freq.to(input_ids.device)[None, None, :]
         emb = torch.cat((freqs, freqs), dim=-1)
@@ -403,8 +507,9 @@ class LoopedSparseMoeTextModel(nn.Module):
         stream = LoomMatrixStream(self.matrix_stream, self.matrix_shape, self.config.layernorm_epsilon) if self.matrix_stream is not None else None
         matrix = (lambda b_idx: {"matrix": (stream, f"block{b_idx}")}) if stream is not None else (lambda b_idx: {})
         aux_accum: list[torch.Tensor] = []
+        block_args = dict(doc_id=doc_id, aux_accum=aux_accum, input_validity=input_validity)
         for idx in self.shape["prelude_indices"]:
-            hidden = self.layers[idx](hidden, cos, sin, doc_id=doc_id, aux_accum=aux_accum, **matrix(idx))
+            hidden = self.layers[idx](hidden, cos, sin, **block_args, **matrix(idx))
         mode, visits = self.config.reading, int(self.config.middle_visits)
         independent = mode in {"hybrid", "full"}
         first_only = self.config.matrix_visits == "first"
@@ -430,7 +535,7 @@ class LoopedSparseMoeTextModel(nn.Module):
                 start = hidden
                 if history is not None:
                     hidden = history.enter(start, visit)
-                hidden = bank(hidden, cos, sin, doc_id=doc_id, window=win, visit_idx=visit, aux_accum=aux_accum, **extra)
+                hidden = bank(hidden, cos, sin, window=win, visit_idx=visit, **block_args, **extra)
                 if history is not None:
                     hidden = history.finish(start, hidden, visit)
             if history is not None:
@@ -438,7 +543,7 @@ class LoopedSparseMoeTextModel(nn.Module):
             if self.input_injection is not None:
                 hidden = self.input_injection.exit_inject(hidden, source, group, visits)
         for idx in self.shape["coda_indices"]:
-            hidden = self.layers[idx](hidden, cos, sin, doc_id=doc_id, aux_accum=aux_accum, **matrix(idx))
+            hidden = self.layers[idx](hidden, cos, sin, **block_args, **matrix(idx))
         self._aux_loss_sum = torch.stack(aux_accum).sum() if (aux_accum and torch.is_grad_enabled()) else None
         return SimpleNamespace(last_hidden_state=self.norm(hidden).to(hidden.dtype), hidden_states=None)
 
@@ -465,8 +570,18 @@ class LoopedSparseMoeForCausalLM(nn.Module):
         cu_seqlens: torch.Tensor | None = None,
         labels: torch.Tensor | None = None,
         loopweave_step: int | None = None,
+        *,
+        doc_id: torch.Tensor | None = None,
+        input_validity: torch.Tensor | None = None,
     ):
-        out = self.model(input_ids=input_ids, position_ids=position_ids, cu_seqlens=cu_seqlens, loopweave_step=loopweave_step)
+        out = self.model(
+            input_ids=input_ids,
+            position_ids=position_ids,
+            cu_seqlens=cu_seqlens,
+            loopweave_step=loopweave_step,
+            doc_id=doc_id,
+            input_validity=input_validity,
+        )
         self._aux_loss_sum = self.model._aux_loss_sum
         logits = F.linear(out.last_hidden_state.to(self.lm_head.weight.dtype), self.lm_head.weight)
         loss = None if labels is None else F.cross_entropy(logits.float().reshape(-1, logits.shape[-1]), labels.reshape(-1))
@@ -493,6 +608,9 @@ def load_looped_moe(
     simplicial_kernel: str = "key_owned",
     triadic_feature_dim: int = 4,
     loop_simp_mode: str = "shared",
+    reference_numerics: bool = False,
+    rc_first_history_window: int = 4096,
+    rc_repeat_history_window: int = 64,
 ) -> LoopedSparseMoeForCausalLM:
     """Instantiate `LoopedSparseMoeForCausalLM` with exact initialization and parameter dtypes."""
     overrides = {
@@ -511,19 +629,42 @@ def load_looped_moe(
         "simplicial_kernel": str(simplicial_kernel),
         "triadic_feature_dim": int(triadic_feature_dim),
         "loop_simp_mode": str(loop_simp_mode),
+        "reference_numerics": bool(reference_numerics),
+        "rc_first_history_window": int(rc_first_history_window),
+        "rc_repeat_history_window": int(rc_repeat_history_window),
     }
     if reading:
         overrides["reading"] = str(reading)
+    if reference_numerics and preset == "222-b":
+        # The frozen 2:2:2 arm disabled its upstream SwiGLU fusion.
+        overrides["swiglu_intermediate"] = "bf16"
     config = LoopedSparseMoeConfig(preset=preset, **overrides)
     model = LoopedSparseMoeForCausalLM(config)
     std = float(config.init_method_std)
     out_std = std / math.sqrt(2.0 * float(model.model.shape["logical_blocks"]))
     gen = torch.Generator(device="cpu").manual_seed(int(seed))
+    if config.attn_variant in READ_CALIBRATED_VARIANTS:
+        rc_attention = model.model.layers[model.model.shape["middle_offset"]].self_attn
+        rc_attention.rc_kda.reset_parameters(torch.Generator(device="cpu").manual_seed(int(seed) + 1))
+        higher_gen = torch.Generator(device="cpu").manual_seed(int(seed) + 2)
+        rc_prefix = f"model.layers.{model.model.shape['middle_offset']}.self_attn."
+        if model.model.loopweave is not None:
+            # Construction consumes different RNG draws when companion modules are present.
+            edc_gen = torch.Generator(device="cpu").manual_seed(int(seed) + 3)
+            with torch.no_grad():
+                for edc in model.model.loopweave.edc:
+                    edc.entry_qk.normal_(std=0.02, generator=edc_gen)
+                    edc.delta_query.normal_(std=0.02, generator=edc_gen)
+    else:
+        rc_prefix = None
     with torch.no_grad():
         for name, param in model.named_parameters():
+            read_calibrated_param = rc_prefix is not None and name.startswith(rc_prefix)
             if any(
-                k in name
-                for k in ("loopweave.", "visit_gains.", "input_injection.", "matrix_stream.", "triadic_A_log", "triadic_dt_bias")
+                k in name for k in (
+                    "loopweave.", "visit_gains.", "input_injection.", "matrix_stream.",
+                    "triadic_A_log", "triadic_dt_bias", ".rc_kda.", ".rc_gains.",
+                )
             ):
                 pass
             elif "short_kv_proj" in name:
@@ -532,10 +673,11 @@ def load_looped_moe(
                 param.fill_(1.0)
             else:
                 s = out_std if (name.endswith(".proj.weight") or name.endswith(".fc2.weight") or name.endswith(".down_proj")) else std
+                param_gen = higher_gen if read_calibrated_param else gen
                 if param.dtype == torch.float32:
-                    param.normal_(0.0, s, generator=gen)
+                    param.normal_(0.0, s, generator=param_gen)
                 else:
-                    param.copy_(torch.empty(param.shape, dtype=torch.float32).normal_(0.0, s, generator=gen).to(param.dtype))
+                    param.copy_(torch.empty(param.shape, dtype=torch.float32).normal_(0.0, s, generator=param_gen).to(param.dtype))
             keep_fp32 = (
                 ".router.weight" in name
                 or "loopweave." in name
@@ -545,17 +687,22 @@ def load_looped_moe(
                 or "triadic_dt_bias" in name
                 or ("matrix_stream." in name and (param.ndim == 1 or name.endswith("gate") or name.endswith("static")))
             )
-            target_dt = torch.float32 if keep_fp32 else torch.bfloat16
+            target_dt = torch.float32 if keep_fp32 and not reference_numerics else torch.bfloat16
+            if ".rc_gains." in name or (".rc_kda." in name and getattr(param, "_keep_fp32", False)):
+                target_dt = torch.float32
             if param.dtype != target_dt:
                 param.data = param.data.to(target_dt)
-            if param.ndim == 1 or "visit_gains." in name or ("loopweave.edc" in name and ".raw." in name):
+            if param.ndim == 1 or ".rc_gains." in name or "visit_gains." in name or ("loopweave.edc" in name and ".raw." in name):
                 param._no_weight_decay = True
     model.lm_head.weight = model.model.embed_tokens.weight
     model.to(device=device)
     return model
 
 
-def looped_moe_model_flops(config: LoopedSparseMoeConfig, n: int, *, backward: bool = True) -> float:
+def looped_moe_model_flops(
+    config: LoopedSparseMoeConfig, n: int, *, backward: bool = True,
+    read_calibrated: "ReadCalibratedKDA | None" = None,
+) -> float:
     w, q, g, d = int(config.hidden_size), int(config.num_attention_heads), int(config.num_query_groups), int(config.kv_channels)
     variant, scope = str(config.attn_variant), str(config.attn_scope)
     sw, te = int(config.short_window), int(config.triadic_feature_dim)
@@ -568,6 +715,24 @@ def looped_moe_model_flops(config: LoopedSparseMoeConfig, n: int, *, backward: b
     mid_global = groups * visits - mid_local
     n_global, n_local = n_pre + n_coda + mid_global, mid_local
     n_moe_tail, n_moe_mid = n_pre_moe + n_coda, groups * visits
+    rc_work = 0.0
+    if variant in READ_CALIBRATED_VARIANTS:
+        if read_calibrated is None:
+            raise ValueError("Read-Calibrated KDA FLOPs require the instantiated mixer")
+        n_global, n_local = n_pre + n_coda, 0
+        rc_work = sum(read_calibrated.useful_flops_per_token(n, visit_idx=i, backward=backward) for i in range(visits))
+        branches = READ_CALIBRATED_VARIANTS[variant]
+        linear_work = w * d * (2 * q + 2 * g) if branches else 0
+        if "simplicial" in branches:
+            linear_work += w * 2 * g * d
+            rc_work += visits * (12 if backward else 4) * q * d * causal_triples(n, sw, int(config.local_window)) / max(1, n)
+        if "triadic" in branches:
+            linear_work += w * (((q + g) * te if te > 1 else 0) + g * te + g)
+            rc_work += visits * (6 if backward else 2) * (q + 2 * g) * te * d * d
+        if "direct128" in branches:
+            linear_work += w * d * (q + g) + 3 * w * g
+            rc_work += visits * (6 if backward else 2) * (q + 2 * g) * 2 * d * d
+        rc_work += visits * (6 if backward else 2) * linear_work
     attn_mats = (n_global + n_local) * w * d * (2 * q + 2 * g)
     loc_simp, loc_tri = _higher_attn_flags(variant, scope, True)
     glob_simp, glob_tri = _higher_attn_flags(variant, scope, False)
@@ -601,13 +766,13 @@ def looped_moe_model_flops(config: LoopedSparseMoeConfig, n: int, *, backward: b
             else (12 if backward else 4) * q * d * n_global * causal_pairs(n, n) / max(1, n)
         )
     )
-    return (6 if backward else 2) * matrices + loc_core + glob_core
+    return (6 if backward else 2) * matrices + loc_core + glob_core + rc_work
 
 
 def looped_moe_metadata(model: LoopedSparseMoeForCausalLM) -> dict:
     cfg = model.config
     params = sum(p.numel() for p in model.parameters())
-    return {
+    meta = {
         "arch": "looped_moe",
         "preset": cfg.preset,
         "reading": str(cfg.reading),
@@ -618,6 +783,8 @@ def looped_moe_metadata(model: LoopedSparseMoeForCausalLM) -> dict:
         "visit_gains": bool(cfg.visit_gains),
         "visit_gain_mode": str(cfg.visit_gain_mode),
         "visit_gain_gate": str(cfg.visit_gain_gate),
+        "reference_numerics": bool(cfg.reference_numerics),
+        "swiglu_intermediate": str(cfg.swiglu_intermediate),
         "input_injection": str(cfg.input_injection),
         "matrix_stream": str(cfg.matrix_stream),
         "matrix_visits": str(cfg.matrix_visits),
@@ -629,6 +796,16 @@ def looped_moe_metadata(model: LoopedSparseMoeForCausalLM) -> dict:
         "per_rank_parameters": int(params),
         "compensation_parameters": 0,
     }
+    if cfg.attn_variant in READ_CALIBRATED_VARIANTS:
+        meta["read_calibrated"] = {
+            "history_windows": [cfg.rc_first_history_window, *([cfg.rc_repeat_history_window] * (cfg.middle_visits - 1))],
+            "companions": list(READ_CALIBRATED_VARIANTS[cfg.attn_variant]),
+            "direct_address_state": [1, 128, 64] if cfg.attn_variant == "kda-rc-direct128" else None,
+            "simplicial_long_window": int(cfg.local_window),
+            "triadic_feature_dim": int(cfg.triadic_feature_dim),
+            "flops_scope": "unpadded dense sequence estimate before document clipping",
+        }
+    return meta
 
 
 # ---------------------------------------------------------------------------

@@ -129,7 +129,7 @@ def verify_oss_mount(target_path: str | Path) -> str:
             if len(parts) < 3:
                 continue
             mnt, fstype = parts[1], parts[2]
-            if (resolved == mnt or resolved.startswith(mnt.rstrip("/") + "/")) and len(mnt) > len(best_mount):
+            if (resolved == mnt or resolved.startswith(mnt.rstrip("/") + "/")) and len(mnt) >= len(best_mount):
                 best_mount, best_fs = mnt, fstype
     if "ossfs" not in best_fs:
         raise RuntimeError(
@@ -145,8 +145,18 @@ def compute_lr(
     schedule: str,
     *,
     min_lr_ratio: float = 0.05,
+    warmup_steps: int | None = None,
 ) -> float:
     """Learning-rate schedule over [0, total_steps)."""
+    if warmup_steps is not None:
+        if schedule != "cosine" or not 0 <= warmup_steps < total_steps:
+            raise ValueError("explicit warmup requires cosine and fewer warmup than training steps")
+        # Apply the rate at the number of completed updates. A positive warmup
+        # starts the first optimizer update at zero, as in Megatron's scheduler.
+        if step < warmup_steps:
+            return peak_lr * step / warmup_steps
+        decay = min(1.0, (step - warmup_steps) / (total_steps - warmup_steps))
+        return peak_lr * (min_lr_ratio + (1.0 - min_lr_ratio) * (1.0 + math.cos(math.pi * decay)) / 2.0)
     if total_steps <= 1:
         return peak_lr
     if schedule == "constant":

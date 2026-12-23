@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 
 import pytest
 
@@ -17,20 +18,34 @@ def test_links_are_immutable_and_share_payloads(tmp_path, monkeypatch):
     assert (remote / "payload").read_bytes() == b"checkpoint"
 
 
-def test_missing_oss_mount_never_silently_writes_local_disk(tmp_path, monkeypatch):
-    monkeypatch.setattr(
-        oss_checkpoint.subprocess,
-        "check_output",
-        lambda *a, **k: json.dumps(
-            {
-                "filesystems": [{"target": "/", "fstype": "ext4"}],
-            }
-        ),
-    )
+def test_missing_oss_mount_never_silently_writes_local_disk(tmp_path):
     local, remote = tmp_path / "nas", tmp_path / "unmounted" / "checkpoint"
     with pytest.raises(ValueError, match="not mounted OSS"):
         oss_checkpoint.prepare_link(local, remote)
     assert not local.exists() and not remote.exists()
+
+
+@pytest.mark.parametrize(
+    ("visible_id", "vfs", "superblock", "failure"),
+    [(42, "rw", "rw", None), (41, "rw", "rw", "not mounted OSS"),
+     (42, "ro", "rw", "read-only OSS"), (42, "rw", "ro", "read-only OSS")],
+)
+def test_stacked_mount_checks_the_opened_path(tmp_path, monkeypatch, visible_id, vfs, superblock, failure):
+    def read_proc(path):
+        if path.parent == Path("/proc/self/fdinfo"):
+            return f"mnt_id:\t{visible_id}\n"
+        assert path == Path("/proc/self/mountinfo")
+        return ("41 1 0:1 / /oss\\040data rw - ext4 /dev/vda rw\n"
+                f"42 41 0:2 / /oss\\040data {vfs} - fuse.ossfs2 ossfs2 {superblock}\n")
+
+    monkeypatch.setattr(Path, "read_text", read_proc)
+    if failure:
+        with pytest.raises(ValueError, match=failure):
+            oss_checkpoint.require_oss_mount(tmp_path / "new")
+    else:
+        assert oss_checkpoint.require_oss_mount(tmp_path / "new") == {
+            "target": "/oss data", "fstype": "fuse.ossfs2",
+        }
 
 
 def test_evaluation_catalog_rejects_duplicate_milestones(tmp_path, monkeypatch):

@@ -1,0 +1,31 @@
+{
+  "name": "inkling-mini-navigation-open-grpo-long-20261208",
+  "init": "inkling-mini-navigation-open-head-20261208/adapter.safetensors",
+  "initial_adapter_sha256": "7e336a45391afc14f355a1f1e0a54ce6072c0e0fa5dc84cc904465b5c0cde0a1",
+  "cohort_sha256": "bacfea19970b4cd8b866f46299abdd6e07fcddf560d1f61a349abb64564c8264",
+  "primary_panel_sha256": "6e4a987e71de856c516544213df60fec42c096fb51adb0971f9293f0e0079341",
+  "confirmation_panel_sha256": "f8f58fddbe6ad52d4e4a97151579a15440d24a031bda03ff5142e3b177713f46",
+  "released_identity": "sha256:65e60f51aa1284d4fb022584908c315270334d991828bb774af60584523539d1",
+  "seeds": [
+    901,
+    902
+  ],
+  "updates": 256,
+  "group_size": 8,
+  "temperature": 0.85,
+  "training_token_cap": 64,
+  "evaluation_token_cap": 512,
+  "replay_tolerance": 0.12,
+  "learning_rate": 5e-05,
+  "grad_clip": 1.0,
+  "max_no_signal": 4,
+  "trigger": "Require both seeds in the full-response step-16 pilot to pass its independent paired progress and raw retention gates, as well as its double-passing upstream open head. Checksum restored policy and AdamW state per seed; fixed control remains initial open head.",
+  "objective": "Resume native full-response eight-sample binary-verifier GRPO with all prior optimizer and no-signal counters. 240 additional previously unused published training layouts per seed; read back optimizer and adapter every 16 boards. Uniform random generation tapes paired with fixed learned control at every update. Seed orders are independently frozen and partly share layouts, never repeats within a seed.",
+  "admission": "Hard stop after four consecutive groups without mixed rewards and nonzero gradients, including across block boundaries. Never start another block if either seed stops or receives no genuine full success. Enforce wall-time deadline from the original allocation. Resume at the last fully verified four-arm block only.",
+  "eval": "Final 48 entirely new navigation boards: twelve at each distance 2/3/4 primary and three each distance 5\u20138 exploratory; eight independent workplace groups. Three reused Wilson theorem tasks are numbered retention-only and excluded from fresh capability counts. Four native 512-token greedy policies. Each seed must gain >=2 net primary shortest solves on the 36 distance 2\u20134 boards relative to the fixed open head and preserve raw office/formal relative to both control and released. Report longer-distance navigation separately; no further scaling.",
+  "recovery": "Blocks are atomic, isolated attempts; reload both candidate optimizer/adapter and trailing no-signal count from verified previous block. Control remains initial open head. Prompt, native RNG seed scheme, temperature, active-token loss, training cap, clipping and epsilon thresholds are unchanged.",
+  "predecessor_contract_sha256": "04ebab23cdd37369839a5bad99c69265c704e97ff2ec10f5d08eab68d7e24d4c",
+  "predecessor_source_manifest_sha256": "694eb91b0df8ee2ae7ccede3bc63d4eb88df6dc04eb6afa4cf4b64457bd1e597",
+  "resume_step": 16,
+  "block": 16
+}

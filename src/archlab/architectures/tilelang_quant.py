@@ -3413,6 +3413,7 @@ def quantize_mxfp8_dual_utccp(
     seed_row: int = 0,
     seed_col: int = 0,
     active_m: torch.Tensor | None = None,
+    rng_rows: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Single-read dual-quantize `[M, K]` BF16 matrix into row-major and transposed UTCCP MXFP8."""
     m, k = int(x.shape[0]), int(x.shape[1])
@@ -3425,7 +3426,7 @@ def quantize_mxfp8_dual_utccp(
     sf = torch.empty(((m // 128) * (k // 256), 2, 128), device=x.device, dtype=torch.uint32)
     xt = torch.empty((k, m), device=x.device, dtype=torch.float8_e4m3fn)
     sft = torch.empty(((k // 128) * (m // 256), 2, 128), device=x.device, dtype=torch.uint32)
-    _tl_moe_bf16_to_mxfp8_dual_utccp_k(m, k, int(bool(use_sr)))(
+    _tl_moe_bf16_to_mxfp8_dual_utccp_k(m, k, int(bool(use_sr)), m if rng_rows is None else rng_rows)(
         x.contiguous(), active_m, int(seed_row) & 0xFFFFFFFF, xq, sf, xt, sft
     )
     return xq, sf, xt, sft
@@ -4590,7 +4591,7 @@ __device__ __forceinline__ void store_mxfp8_transposed_128x128_coalesced(
 
 template <typename SMEM_T, int SMEM_STRIDE, bool ALLOW_SR>
 __device__ __forceinline__ void quantize_smem_col_to_mxfp8_t(
-    void* smem_tile, void* xt_f8_ptr, void* sft_utccp_ptr, int m_blk, int k_blk, int M, int use_sr, uint32_t seed
+    void* smem_tile, void* xt_f8_ptr, void* sft_utccp_ptr, int m_blk, int k_blk, int M, int use_sr, uint32_t seed, int rng_rows = 0
 ) {
     const SMEM_T* smem = reinterpret_cast<const SMEM_T*>(smem_tile);
     int tx = static_cast<int>(threadIdx.x), gk = k_blk * 128 + tx;
@@ -4606,7 +4607,7 @@ __device__ __forceinline__ void quantize_smem_col_to_mxfp8_t(
         for (int j = 0; j < 8; ++j) {
             float4 fv = make_float4(v[4 * j] * inv_s, v[4 * j + 1] * inv_s, v[4 * j + 2] * inv_s, v[4 * j + 3] * inv_s);
             out_q[g * 8 + j] = (ALLOW_SR && use_sr)
-                ? f32x4_to_e4m3x4_rs(fv, philox4x32_hash(seed, static_cast<uint32_t>(gk * (M >> 2) + m_blk * 32 + g * 8 + j), static_cast<uint32_t>(g * 8 + j)))
+                ? f32x4_to_e4m3x4_rs(fv, philox4x32_hash(seed, static_cast<uint32_t>(gk * ((rng_rows ? rng_rows : M) >> 2) + m_blk * 32 + g * 8 + j), static_cast<uint32_t>(g * 8 + j)))
                 : f32x4_to_e4m3x4_rn(fv);
         }
         sf_out |= static_cast<uint32_t>(eb) << (g * 8);
@@ -4670,7 +4671,7 @@ __device__ __forceinline__ void bf16_to_mxfp8_transpose_128x128_utccp(
 
 __device__ __forceinline__ void bf16_to_mxfp8_dual_128x128_utccp(
     const void* x_bf16_ptr, const void* xq_f8_ptr, const void* sf_utccp_ptr,
-    const void* xt_f8_ptr, const void* sft_utccp_ptr, const void* smem_tile, const void* active_m_ptr, int M, int K, int use_sr, uint32_t seed
+    const void* xt_f8_ptr, const void* sft_utccp_ptr, const void* smem_tile, const void* active_m_ptr, int M, int K, int use_sr, uint32_t seed, int rng_rows
 ) {
     int m_blk = static_cast<int>(blockIdx.x), k_blk = static_cast<int>(blockIdx.y), tx = static_cast<int>(threadIdx.x);
     if (m_blk * 128 >= reinterpret_cast<const int*>(active_m_ptr)[0]) return;
@@ -4707,13 +4708,13 @@ __device__ __forceinline__ void bf16_to_mxfp8_dual_128x128_utccp(
     __syncthreads();
     int tile_idx_r = m_blk * (K >> 8) + (k_blk >> 1), src_r = (tx & 3) * 32 + (tx >> 2);
     reinterpret_cast<uint32_t*>(const_cast<void*>(sf_utccp_ptr))[(tile_idx_r * 2 + (k_blk & 1)) * 128 + tx] = smem_sf_row[src_r];
-    quantize_smem_col_to_mxfp8_t<__nv_bfloat16, 136, true>(const_cast<void*>(smem_tile), const_cast<void*>(xt_f8_ptr), const_cast<void*>(sft_utccp_ptr), m_blk, k_blk, M, use_sr, seed ^ 0x9E3779B9u);
+    quantize_smem_col_to_mxfp8_t<__nv_bfloat16, 136, true>(const_cast<void*>(smem_tile), const_cast<void*>(xt_f8_ptr), const_cast<void*>(sft_utccp_ptr), m_blk, k_blk, M, use_sr, seed ^ 0x9E3779B9u, rng_rows);
 }
 
 __device__ __forceinline__ void batched_nvfp4_to_mxfp8_sr_transpose_128x128(
     const void* xq_u8_ptr, const void* sfx_utccp_ptr, const void* outer_x_ptr,
     const void* xt_f8_ptr, const void* sft_utccp_ptr, const void* smem_tile, const void* active_m_ptr,
-    int M, int K, int k_tile, int use_sr, uint32_t seed
+    int M, int K, int k_tile, int use_sr, uint32_t seed, int rng_rows
 ) {
     size_t e = static_cast<size_t>(blockIdx.z);
     int m_blk = static_cast<int>(blockIdx.x), k_blk = static_cast<int>(blockIdx.y), tx = static_cast<int>(threadIdx.x);
@@ -4742,7 +4743,7 @@ __device__ __forceinline__ void batched_nvfp4_to_mxfp8_sr_transpose_128x128(
         }
     }
     __syncthreads();
-    quantize_smem_col_to_mxfp8_t<float, 132, true>(const_cast<void*>(smem_tile), const_cast<void*>(xt_f8_ptr), const_cast<void*>(sft_utccp_ptr), m_blk, k_blk, M, use_sr, seed);
+    quantize_smem_col_to_mxfp8_t<float, 132, true>(const_cast<void*>(smem_tile), const_cast<void*>(xt_f8_ptr), const_cast<void*>(sft_utccp_ptr), m_blk, k_blk, M, use_sr, seed, rng_rows);
 }
 
 __device__ __forceinline__ void batched_mxfp8_to_mxfp8_transpose_128x128(
@@ -5099,6 +5100,7 @@ __device__ __forceinline__ void prob_soft_swiglu_fwd_row(
     float pr = has_prob ? reinterpret_cast<const float*>(prob_ptr)[row] : 1.0f;
     const __nv_bfloat16* gp = reinterpret_cast<const __nv_bfloat16*>(gu_ptr) + static_cast<size_t>(row) * (2 * I_pad), *up = gp + I_pad;
     float inv_g = (g_cap > 0.0f) ? (1.0f / g_cap) : 0.0f, inv_u = (u_cap > 0.0f) ? (1.0f / u_cap) : 0.0f, amax = 0.0f;
+    const bool bf16_swiglu = g_cap < -0.5f && g_cap > -1.5f;
     for (int col8 = tx; col8 < pad8; col8 += bdim) {
         if (col8 >= act8) { reinterpret_cast<uint4*>(op)[col8] = z; continue; }
         float g[8], u[8], o[8];
@@ -5108,9 +5110,11 @@ __device__ __forceinline__ void prob_soft_swiglu_fwd_row(
         for (int k = 0; k < 8; ++k) {
             float sig = 1.0f / (1.0f + expf(-g[k]));
             float act = (g_cap > 0.0f) ? (g_cap * tanhf(g[k] * inv_g) * sig) : (g[k] * sig);
-            if (g_cap < -0.5f && g_cap > -1.5f) act = __bfloat162float(__float2bfloat16_rn(act));
+            if (bf16_swiglu) act = __bfloat162float(__float2bfloat16_rn(act));
             float su = (u_cap > 0.0f) ? (u_cap * tanhf(u[k] * inv_u)) : u[k];
-            o[k] = has_prob ? (act * su * pr) : (act * su);
+            act *= su;
+            if (bf16_swiglu) act = __bfloat162float(__float2bfloat16_rn(act));
+            o[k] = has_prob ? act * pr : act;
             if (has_outer) { float ob = __bfloat162float(__float2bfloat16_rn(o[k])); o[k] = ob; amax = fmaxf(amax, fabsf(ob)); }
         }
         store_bf16x8(op + col8 * 8, o);
@@ -5143,6 +5147,7 @@ __device__ __forceinline__ void prob_soft_swiglu_bwd_row(
     const __nv_bfloat16* dyp = reinterpret_cast<const __nv_bfloat16*>(dy_ptr) + static_cast<size_t>(row) * I_pad;
     const __nv_bfloat16* gp = reinterpret_cast<const __nv_bfloat16*>(gu_ptr) + static_cast<size_t>(row) * (2 * I_pad), *up = gp + I_pad;
     float inv_g = (g_cap > 0.0f) ? (1.0f / g_cap) : 0.0f, inv_u = (u_cap > 0.0f) ? (1.0f / u_cap) : 0.0f, dprob_loc = 0.0f;
+    const bool bf16_swiglu = g_cap < -0.5f && g_cap > -1.5f;
     for (int col8 = tx; col8 < pad8; col8 += bdim) {
         if (col8 >= act8) { reinterpret_cast<uint4*>(dgp)[col8] = z; reinterpret_cast<uint4*>(dup)[col8] = z; continue; }
         float dy[8], g[8], u[8], dg[8], du[8];
@@ -5152,13 +5157,21 @@ __device__ __forceinline__ void prob_soft_swiglu_bwd_row(
             float sig = 1.0f / (1.0f + expf(-g[k]));
             float tg = (g_cap > 0.0f) ? tanhf(g[k] * inv_g) : 0.0f, tu = (u_cap > 0.0f) ? tanhf(u[k] * inv_u) : 0.0f;
             float sg = (g_cap > 0.0f) ? (g_cap * tg) : g[k], su = (u_cap > 0.0f) ? (u_cap * tu) : u[k];
+            float df = has_prob ? (dy[k] * pr) : dy[k];
+            float gate = sg * sig;
+            if (bf16_swiglu) {
+                gate = __bfloat162float(__float2bfloat16_rn(gate));
+                df = __bfloat162float(__float2bfloat16_rn(df));
+            }
             if (has_prob) {
-                float act_u = (g_cap < -0.5f && g_cap > -1.5f) ? (__bfloat162float(__float2bfloat16_rn(sg * sig)) * su) : (sg * sig * su);
+                float act_u = gate * su;
+                if (bf16_swiglu) act_u = __bfloat162float(__float2bfloat16_rn(act_u));
                 dprob_loc += dy[k] * act_u;
             }
-            float df = has_prob ? (dy[k] * pr) : dy[k];
-            du[k] = df * sg * sig * (1.0f - tu * tu);
-            dg[k] = df * su * sig * ((1.0f - tg * tg) + sg * (1.0f - sig));
+            float dgate = df * su;
+            if (bf16_swiglu) dgate = __bfloat162float(__float2bfloat16_rn(dgate));
+            du[k] = (bf16_swiglu ? df * gate : df * sg * sig) * (1.0f - tu * tu);
+            dg[k] = dgate * sig * ((1.0f - tg * tg) + sg * (1.0f - sig));
         }
         store_bf16x8(dgp + col8 * 8, dg); store_bf16x8(dup + col8 * 8, du);
     }
@@ -5470,7 +5483,7 @@ def _tl_moe_bf16_to_mxfp8_transpose_utccp_k(M: int, K: int, use_sr: int):
 
 
 @tilelang.jit
-def _tl_moe_bf16_to_mxfp8_dual_utccp_k(M: int, K: int, use_sr: int):
+def _tl_moe_bf16_to_mxfp8_dual_utccp_k(M: int, K: int, use_sr: int, rng_rows: int):
     assert K % 256 == 0 and M % 256 == 0
     m_tiles, k_tiles, k_tiles_t, m_tiles_t = M // 128, K // 256, K // 128, M // 256
 
@@ -5479,13 +5492,13 @@ def _tl_moe_bf16_to_mxfp8_dual_utccp_k(M: int, K: int, use_sr: int):
         with T.Kernel(M // 128, K // 128, threads=128):
             T.import_source(QUANT_MOE_CUDA)
             smem = T.alloc_shared((128 * 136,), "uint16")
-            T.call_extern("void", "archlab_moe::bf16_to_mxfp8_dual_128x128_utccp", X.data, Xq.data, SF_utccp.data, XT.data, SFT_utccp.data, smem.data, ActiveM.data, M, K, use_sr, seed)
+            T.call_extern("void", "archlab_moe::bf16_to_mxfp8_dual_128x128_utccp", X.data, Xq.data, SF_utccp.data, XT.data, SFT_utccp.data, smem.data, ActiveM.data, M, K, use_sr, seed, rng_rows)
 
     return main
 
 
 @tilelang.jit
-def _tl_batched_nvfp4_to_mxfp8_sr_transpose_core_k(E: int, M: int, K: int, k_tile_in: int, use_sr: int):
+def _tl_batched_nvfp4_to_mxfp8_sr_transpose_core_k(E: int, M: int, K: int, k_tile_in: int, use_sr: int, rng_rows: int):
     assert M % 256 == 0 and K % k_tile_in == 0 and K % 256 == 0
     k_tiles_in, m_tiles_in, num_chunks_in = K // k_tile_in, M // 128, k_tile_in // 64
     k_tiles_out, m_tiles_out = K // 128, M // 256
@@ -5495,7 +5508,7 @@ def _tl_batched_nvfp4_to_mxfp8_sr_transpose_core_k(E: int, M: int, K: int, k_til
         with T.Kernel(M // 128, K // 128, E, threads=128):
             T.import_source(QUANT_MOE_CUDA)
             smem = T.alloc_shared((128 * 132,), "float32")
-            T.call_extern("void", "archlab_moe::batched_nvfp4_to_mxfp8_sr_transpose_128x128", Xq.data, SFX_utccp.data, outer_x.data, XT.data, SFT_utccp.data, smem.data, ActiveM.data, M, K, k_tile_in, use_sr, seed)
+            T.call_extern("void", "archlab_moe::batched_nvfp4_to_mxfp8_sr_transpose_128x128", Xq.data, SFX_utccp.data, outer_x.data, XT.data, SFT_utccp.data, smem.data, ActiveM.data, M, K, k_tile_in, use_sr, seed, rng_rows)
 
     return main
 
@@ -5530,8 +5543,8 @@ def _tl_batched_nvfp4_dequant_transpose_bf16_core_k(E: int, M: int, K: int, k_ti
     return main
 
 
-def _tl_batched_nvfp4_to_mxfp8_sr_transpose_k(E: int, M: int, K: int, k_tile_in: int, use_sr: int, active_m=None):
-    kern = _tl_batched_nvfp4_to_mxfp8_sr_transpose_core_k(E, M, K, k_tile_in, use_sr)
+def _tl_batched_nvfp4_to_mxfp8_sr_transpose_k(E: int, M: int, K: int, k_tile_in: int, use_sr: int, active_m=None, rng_rows=None):
+    kern = _tl_batched_nvfp4_to_mxfp8_sr_transpose_core_k(E, M, K, k_tile_in, use_sr, M if rng_rows is None else rng_rows)
     return lambda xq, sfx, ox, s, xt, sft: kern(xq, sfx, ox, s, xt, sft, active_m if active_m is not None else _active_m_t(xq.device, M))
 
 
@@ -5953,13 +5966,24 @@ def apply_student_quantization(
     comm_quant: bool = True,
     use_rht_comm: bool = True,
     quantize_trunk: str = "all",
+    quantize_vision: bool = False,
 ) -> dict[str, object]:
-    """Configure grouped MoE precision and wrap dense decoder projections with `QuantizedLinear`."""
-    if quantize_trunk not in ("all", "moe_only"):
+    """Configure grouped MoE precision and wrap dense decoder projections with `QuantizedLinear`.
+
+    ``quantize_trunk`` modes:
+      - ``"moe_only"``: quantize only routed grouped MoE experts (dense projections stay BF16).
+      - ``"all"``: quantize both MoE experts and eligible dense trunk projections in ``layer_mode``.
+      - ``"paper_hybrid"``: MiniMax-M4 / Inkling-2 paper recipe — routed MoE experts in NVFP4
+        (body layers) and MXFP8 (tail layers), non-routed dense trunk projections and shared
+        experts always in MXFP8 (never NVFP4).
+    """
+    if quantize_trunk not in ("all", "moe_only", "paper_hybrid"):
         raise ValueError(f"unknown quantize_trunk: {quantize_trunk!r}")
     norm_mode, implied_bwd = _normalize_precision_mode(precision)
     eff_nvfp4_bwd = bool(nvfp4_bwd or implied_bwd or norm_mode == "nvfp4-naive")
-    layers = model.model.layers
+    outer_backbone = getattr(model, "model", model)
+    backbone = getattr(outer_backbone, "language_model", outer_backbone)
+    layers = backbone.layers
     if norm_mode == "bf16":
         for layer in layers:
             mlp = getattr(layer, "mlp", None)
@@ -5975,7 +5999,9 @@ def apply_student_quantization(
             "quantize_trunk": quantize_trunk,
             "quantized_modules": 0,
             "quantized_moe_blocks": 0,
+            "quantized_vision_modules": 0,
             "tail_mxfp8_layers": [],
+            "dense_mode": "bf16",
             "use_sr": False,
             "use_4over6": False,
             "nvfp4_bwd": False,
@@ -5984,7 +6010,7 @@ def apply_student_quantization(
         }
     n_layers = len(layers)
     tail = math.ceil(n_layers / 6) if (fp4_tail_layers < 0 and norm_mode == "nvfp4-4bit") else max(0, min(n_layers, int(fp4_tail_layers)))
-    custom_tail = getattr(getattr(model, "model", None), "_tail_bank_indices", None)
+    custom_tail = getattr(backbone, "_tail_bank_indices", None)
     if norm_mode in ("nvfp4-4bit", "nvfp4-naive"):
         if custom_tail is not None:
             tail_indices = list(custom_tail[-tail:]) if tail > 0 else []
@@ -5996,9 +6022,15 @@ def apply_student_quantization(
     eff_rht_comm = bool(use_rht_comm) if eff_comm_quant else False
     replaced = 0
     moe_configured = 0
-    wrap_dense = quantize_trunk == "all"
+    vision_replaced = 0
+    wrap_dense = quantize_trunk in ("all", "paper_hybrid")
+    dense_always_mxfp8 = quantize_trunk == "paper_hybrid"
     for idx, layer in enumerate(layers):
         layer_mode = "mxfp8" if (norm_mode == "mxfp8" or idx in tail_indices) else norm_mode
+        dense_mode = "mxfp8" if dense_always_mxfp8 else layer_mode
+        dense_use_sr = False if dense_mode == "mxfp8" else (bool(use_sr) and norm_mode != "nvfp4-naive")
+        dense_use_4o6 = False if dense_mode == "mxfp8" else (bool(use_4over6) and dense_mode == "nvfp4-4bit")
+        dense_nvfp4_bwd = False if dense_mode == "mxfp8" else eff_nvfp4_bwd
         targets = []
         attn = getattr(layer, "self_attn", None)
         if attn is not None and wrap_dense:
@@ -6020,7 +6052,7 @@ def apply_student_quantization(
                 mlp.use_sr = bool(use_sr) and norm_mode != "nvfp4-naive"
                 mlp.use_4over6 = bool(use_4over6) and layer_mode == "nvfp4-4bit"
                 mlp.nvfp4_bwd = eff_nvfp4_bwd
-                mlp.comm_quant = eff_comm_quant
+                mlp.comm_quant = eff_comm_quant and (getattr(mlp, "ep_size", 1) > 1)
                 mlp.use_rht_comm = eff_rht_comm
                 moe_configured += 1
             if wrap_dense and isinstance(mlp, nn.Module):
@@ -6040,20 +6072,35 @@ def apply_student_quantization(
                 attr,
                 QuantizedLinear(
                     lin,
-                    layer_mode,
-                    use_sr=(bool(use_sr) and norm_mode != "nvfp4-naive"),
-                    use_4over6=(bool(use_4over6) and layer_mode == "nvfp4-4bit"),
-                    nvfp4_bwd=eff_nvfp4_bwd,
+                    dense_mode,
+                    use_sr=dense_use_sr,
+                    use_4over6=dense_use_4o6,
+                    nvfp4_bwd=dense_nvfp4_bwd,
                 ),
             )
             replaced += 1
+    vision_tower = getattr(model, "vision_tower", None) or getattr(outer_backbone, "vision_tower", None)
+    if quantize_vision and isinstance(vision_tower, nn.Module):
+        for mod in vision_tower.modules():
+            for attr, sub in list(mod._modules.items()):
+                if (
+                    isinstance(sub, nn.Linear)
+                    and not getattr(sub, "_is_quantized_linear", False)
+                    and sub.bias is None
+                    and sub.in_features >= 256
+                    and sub.out_features >= 256
+                ):
+                    setattr(mod, attr, QuantizedLinear(sub, "mxfp8", use_sr=False, use_4over6=False, nvfp4_bwd=False))
+                    vision_replaced += 1
     model.train(model.training)
     return {
         "precision": str(precision),
         "quantize_trunk": quantize_trunk,
         "quantized_modules": replaced,
         "quantized_moe_blocks": moe_configured,
+        "quantized_vision_modules": vision_replaced,
         "tail_mxfp8_layers": tail_indices,
+        "dense_mode": ("mxfp8" if dense_always_mxfp8 else norm_mode) if wrap_dense else "bf16",
         "use_sr": bool(use_sr) and norm_mode != "nvfp4-naive",
         "use_4over6": bool(use_4over6) and norm_mode == "nvfp4-4bit",
         "nvfp4_bwd": eff_nvfp4_bwd,

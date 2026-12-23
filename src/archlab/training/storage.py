@@ -12,7 +12,6 @@ import re
 import shutil
 import sqlite3
 import stat
-import subprocess
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -293,17 +292,29 @@ def retention_main():
 
 
 def require_oss_mount(target):
-    existing = target
+    existing = Path(target).resolve()
     while not existing.exists():
         existing = existing.parent
-    info = json.loads(
-        subprocess.check_output(
-            ["findmnt", "--json", "--target", str(existing), "--output", "TARGET,FSTYPE"], text=True
-        )
-    )["filesystems"][0]
-    if not info["fstype"].startswith("fuse.ossfs"):
-        raise ValueError(f"checkpoint destination is not mounted OSS: {target}")
-    return info
+    # Stacked mounts can share a mountpoint. The opened path identifies which one serves I/O.
+    fd = os.open(existing, os.O_PATH)
+    try:
+        fdinfo = Path(f"/proc/self/fdinfo/{fd}").read_text()
+        mount_id = next(line.split()[1] for line in fdinfo.splitlines() if line.startswith("mnt_id:"))
+        for line in Path("/proc/self/mountinfo").read_text().splitlines():
+            mount, _, superblock = line.partition(" - ")
+            fields = mount.split()
+            if fields[0] != mount_id:
+                continue
+            fstype, _, options = superblock.split()
+            if not fstype.startswith("fuse.ossfs"):
+                break
+            if "rw" not in fields[5].split(",") or "rw" not in options.split(","):
+                raise ValueError(f"checkpoint destination is on read-only OSS: {target}")
+            mountpoint = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), fields[4])
+            return {"target": mountpoint, "fstype": fstype}
+    finally:
+        os.close(fd)
+    raise ValueError(f"checkpoint destination is not mounted OSS: {target}")
 
 
 def prepare_link(local, target):

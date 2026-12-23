@@ -1,0 +1,17 @@
+{
+  "init": "inkling-mini-navigation-open-head-20261208/adapter.safetensors",
+  "initial_adapter_sha256": "7e336a45391afc14f355a1f1e0a54ce6072c0e0fa5dc84cc904465b5c0cde0a1",
+  "released_identity": "sha256:65e60f51aa1284d4fb022584908c315270334d991828bb774af60584523539d1",
+  "evaluation_token_cap": 512,
+  "temperature": 0.85,
+  "name": "inkling-mini-navigation-original-refit-20261208",
+  "cohort_sha256": "77afbc481edb3efe43c977033752ad225e20af375d175a2baa25b2250a64198c",
+  "upstream_source": "dd43921b9fc80e0e4a9b313fce38cd9452c0e0c777218ae10b7dec935a88da9d",
+  "selection_sha256": "253aeada375216c8dfd491bd2fd36cca3846981a011e2543c7ad8cc85d9ad462",
+  "trigger": "After terminal mirrored proposal and before any inference on originally reserved or new blind panels. Select only the original-only model using board-grouped training folds: original beats immutable control in every fold and distance, 14 vs 0 full canonical solves and 12 mirrored. Pin full refit before inference. No alternate candidate after a blind failure.",
+  "objective": "Use all 96 legacy training anchors and 164 unused original walls, without augmentation. Fixed 0.015 ridge, 15 margin, 9 band and rank eight using the verified native prefixes; training-only candidate selection, one frozen state.",
+  "admission": "Verify input census, held-out train-fold results, single published candidate digest, unchanged learned control, and zero previous native generations on both reserved recovery and new evaluation panels.",
+  "evaluation": "Primary and independent confirmation each have 36 fresh 2/3/4-wall layouts (12 per distance), 8 office and 8 known formal cases for retention. Generate exactly once through the raw native 512-token contract on released publisher, learned frozen open head, and fixed original-only candidate. Require >=2 net complete shortest solves vs learned control and workplace/formal no worse than released or learned. Primary must pass before confirmation. Do not select another candidate against either panel.",
+  "fit_sha256": "7ceddc50a78858012c6a95b04c34902a6f888af5f489a1ce73042760b8c7aa4f",
+  "checkpoint_sha256": "019540b026a0058833b7aefb1a5bd6f9c04ca15a7fed0c133a1aad4e6d523319"
+}

@@ -32,6 +32,8 @@ from archlab.architectures.limite_conversion import (
     replace_expanded_limite_attention,
 )
 from archlab.architectures.looped_moe import (
+    LoopedSparseMoeConfig,
+    LoopedSparseMoeForCausalLM,
     load_looped_moe,
     load_untied_moe,
     looped_moe_model_flops,
@@ -149,6 +151,72 @@ def test_glm5_shared_dsa_and_flops() -> None:
     assert inkling2_model_flops(load_inkling2("r0-loop", device="cpu", num_layers=2).config, 128) > 0
     assert looped_moe_model_flops(load_looped_moe("111-a", device="cpu").config, 128) > 0
     assert untied_moe_model_flops(load_untied_moe("r0-222", device="cpu", num_layers=2).config, 128) > 0
+
+
+@pytest.mark.parametrize(("preset", "expected_count"), [("111-b", 171_031_369), ("222-b", 322_313_618)])
+def test_looped_moe_shared_gains_match_frozen_geometry(preset: str, expected_count: int) -> None:
+    config = LoopedSparseMoeConfig(preset, loop_weave="edc", visit_gains=True, visit_gain_mode="shared")
+    with torch.device("meta"):
+        model = LoopedSparseMoeForCausalLM(config)
+    assert sum(param.numel() for param in model.parameters()) == expected_count
+    for group in range(config.middle_groups):
+        first = model.model.visit_gains.for_visit(group, 0)
+        last = model.model.visit_gains.for_visit(group, 3)
+        assert all(a is b for a, b in zip(first, last, strict=True))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for the combined packed TileLang path")
+def test_looped_moe_read_calibrated_companions_preserve_initial_read() -> None:
+    common = dict(
+        device="cuda", seed=2345, loop_weave="edc", visit_gains=True, visit_gain_mode="shared",
+        branch_gate=0.25, reference_numerics=True, triadic_feature_dim=2,
+    )
+    baseline = load_looped_moe("111-b", attn_variant="kda-rc", **common)
+    combined = load_looped_moe("111-b", attn_variant="kda-rc-simplicial-triadic", **common)
+    baseline_params = dict(baseline.named_parameters())
+    combined_params = dict(combined.named_parameters())
+    assert sum(param.numel() for param in baseline_params.values()) == 171_446_233
+    assert all(torch.equal(param, combined_params[name]) for name, param in baseline_params.items())
+    tokens = (torch.arange(128, device="cuda") + 1).unsqueeze(0)
+    tokens[:, 64] = 50256
+    with torch.no_grad():
+        expected = baseline.model(tokens).last_hidden_state
+        actual = combined.model(tokens).last_hidden_state
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        tokens[:, :64] += 1000
+        isolated = combined.model(tokens).last_hidden_state
+        torch.testing.assert_close(isolated[:, 64:], expected[:, 64:], atol=0, rtol=0)
+    combined.model(tokens).last_hidden_state[:, -1].float().square().mean().backward()
+    mixer = combined.model.layers[combined.model.shape["middle_offset"]].self_attn
+    assert set(mixer.rc_gains) == {"simplicial", "triadic"}
+    assert all(torch.isfinite(gate.grad) and gate.grad.abs() > 0 for gate in mixer.rc_gains.values())
+
+
+def test_looped_moe_packed_router_aux_ignores_padding() -> None:
+    torch.manual_seed(7)
+    config = LoopedSparseMoeConfig(
+        "111-b", hidden_size=16, ffn_hidden_size=24, num_attention_heads=2, num_query_groups=1,
+        kv_channels=8, padded_vocab_size=16, middle_experts=2, middle_expert_dim=8, tail_experts=2,
+        tail_expert_dim=8, shared_expert_dim=8, loop_weave="edc", reference_numerics=True,
+        visit_gains=True, visit_gain_mode="shared",
+    )
+    model = LoopedSparseMoeForCausalLM(config)
+    with torch.no_grad():
+        for name, parameter in model.named_parameters():
+            if "loopweave." not in name and "visit_gains." not in name and "norm" not in name:
+                parameter.normal_(0, 0.02)
+
+    tokens = torch.tensor([[2, 3, 4, 5], [6, 7, 8, 9]])
+    doc_id = torch.tensor([[0, 0, 1, 1], [0, 0, 1, 1]], dtype=torch.int32)
+    positions = torch.tensor([[0, 1, 0, 1], [0, 1, 0, 1]])
+    input_validity = torch.tensor([[True, True, False, False], [False, False, False, False]])
+    packed = model(tokens, positions, doc_id=doc_id, input_validity=input_validity)
+    packed_aux = model._aux_loss_sum
+    prefix = model(tokens[:1, :2], positions[:1, :2], doc_id=doc_id[:1, :2])
+    torch.testing.assert_close(packed.logits[:1, :2], prefix.logits)
+    torch.testing.assert_close(packed_aux, model._aux_loss_sum)
+    packed_aux.backward()
+    assert torch.count_nonzero(model.model.embed_tokens.weight.grad[4:10]) == 0
 
 
 def _make_limite_config(*, hidden_size: int = 256, intermediate_size: int = 512, head_dim: int = 64, vocab_size: int = 256, use_tl_ops: bool = False) -> NativeLimiteConfig:

@@ -1058,6 +1058,7 @@ def _tl_flash_gqa_fwd_k(
     scale_log2e = scale * LOG2E
     h_r1 = 1 if has_sink_rel == 1 else 0
     h_r2 = 1 if has_sink_rel == 2 else 0
+    use_rp_smem = 1 if (h_r2 and R_EXT <= 1024) else 0
 
     @T.prim_func
     def main(
@@ -1079,6 +1080,7 @@ def _tl_flash_gqa_fwd_k(
             k_s = T.alloc_shared([BN, D], T.bfloat16)
             v_s = T.alloc_shared([BN, D], T.bfloat16)
             qr_s = T.alloc_shared([BQ if h_r2 else 1, 16 if h_r2 else 1], T.bfloat16)
+            rp_s = T.alloc_shared([R_EXT if use_rp_smem else 1, 16 if use_rp_smem else 1], T.bfloat16)
             doc_q_s = T.alloc_shared([BQ if has_doc else 1], T.int32)
             doc_k_s = T.alloc_shared([BN if has_doc else 1], T.int32)
             if tcgen05:
@@ -1105,6 +1107,8 @@ def _tl_flash_gqa_fwd_k(
             T.copy(Q[b, bx * BQ : (bx + 1) * BQ, h, :], q_s)
             if h_r2:
                 T.copy(QR[b, bx * BQ : (bx + 1) * BQ, h, :], qr_s)
+                if use_rp_smem:
+                    T.copy(RPROJ[:, :], rp_s)
             if has_doc:
                 T.copy(DOC_ID[b, bx * BQ : (bx + 1) * BQ], doc_q_s)
             T.fill(acc_o, 0)
@@ -1129,6 +1133,7 @@ def _tl_flash_gqa_fwd_k(
                 else:
                     T.clear(acc_s)
                     T.gemm(q_s, k_s, acc_s, transpose_B=True, policy=T.GemmWarpPolicy.FullRow)
+                d_min = bx * BQ - (kt + 1) * BN + 1
                 for i, j in T.Parallel(BQ, BN):
                     qi = bx * BQ + i
                     kj = kt * BN + j
@@ -1137,24 +1142,23 @@ def _tl_flash_gqa_fwd_k(
                     if has_doc:
                         cond = cond and ((doc_q_s[i] >> 1) == (doc_k_s[j] >> 1))
                     if h_r1:
-                        rel_v = T.if_then_else(
-                            (dist >= 0) and (dist < R_EXT) and (qi < N),
-                            T.cast(
-                                REL[b, h, T.min(N - 1, qi), T.max(0, T.min(R_EXT - 1, dist))],
-                                "float32",
+                        acc_s[i, j] *= scale_log2e
+                        if (d_min < R_EXT) and (dist >= 0) and (dist < R_EXT) and (qi < N):
+                            acc_s[i, j] += (
+                                T.cast(
+                                    REL[b, h, T.min(N - 1, qi), T.max(0, T.min(R_EXT - 1, dist))],
+                                    "float32",
+                                )
+                                * LOG2E
                             )
-                            * LOG2E,
-                            0.0,
-                        )
-                        val = acc_s[i, j] * scale_log2e + rel_v
+                        val = acc_s[i, j]
                     elif h_r2:
                         acc_s[i, j] *= scale
-                        if (dist >= 0) and (dist < R_EXT) and (qi < N):
+                        if (d_min < R_EXT) and (dist >= 0) and (dist < R_EXT) and (qi < N):
                             d_cl = T.max(0, T.min(R_EXT - 1, dist))
                             for r in T.unroll(16):
-                                acc_s[i, j] += T.cast(qr_s[i, r], "float32") * T.cast(
-                                    RPROJ[d_cl, r], "float32"
-                                )
+                                rp_v = rp_s[d_cl, r] if use_rp_smem else RPROJ[d_cl, r]
+                                acc_s[i, j] += T.cast(qr_s[i, r], "float32") * T.cast(rp_v, "float32")
                         val = acc_s[i, j] * LOG2E
                     else:
                         val = acc_s[i, j] * scale_log2e
@@ -1221,6 +1225,7 @@ def _tl_flash_gqa_bwd_dkdv_k(
     scale_log2e = scale * LOG2E
     h_r1 = 1 if has_sink_rel == 1 else 0
     h_r2 = 1 if has_sink_rel == 2 else 0
+    use_rp_smem = 1 if (h_r2 and R_EXT <= 1024) else 0
 
     @T.prim_func
     def main(
@@ -1244,6 +1249,8 @@ def _tl_flash_gqa_bwd_dkdv_k(
             q_s = T.alloc_shared([BQ, D], T.bfloat16)
             do_s = T.alloc_shared([BQ, D], T.bfloat16)
             qr_s = T.alloc_shared([BQ if h_r2 else 1, 16 if h_r2 else 1], T.bfloat16)
+            rp_s = T.alloc_shared([R_EXT if use_rp_smem else 1, 16 if use_rp_smem else 1], T.bfloat16)
+            rel_tile_s = T.alloc_shared([BQ if h_r1 else 1, (BK + 2) if h_r1 else 1], T.bfloat16)
             lse_s = T.alloc_shared([BQ], T.float32)
             delta_s = T.alloc_shared([BQ], T.float32)
             doc_k_s = T.alloc_shared([BK if has_doc else 1], T.int32)
@@ -1270,6 +1277,8 @@ def _tl_flash_gqa_bwd_dkdv_k(
             dv = T.alloc_fragment([BK, D], T.float32)
             T.copy(K[b, bx * BK : (bx + 1) * BK, hk, :], k_s)
             T.copy(V[b, bx * BK : (bx + 1) * BK, hk, :], v_s)
+            if use_rp_smem:
+                T.copy(RPROJ[:, :], rp_s)
             if has_doc:
                 T.copy(DOC_ID[b, bx * BK : (bx + 1) * BK], doc_k_s)
             if not tcgen05:
@@ -1299,6 +1308,18 @@ def _tl_flash_gqa_bwd_dkdv_k(
                 else:
                     T.clear(score)
                     T.gemm(k_s, q_s, score, transpose_B=True, policy=T.GemmWarpPolicy.FullRow)
+                d_min = qt * BQ - (bx + 1) * BK + 1
+                if h_r1:
+                    for j, i in T.Parallel(BQ, BK):
+                        qi = qt * BQ + j
+                        ki = bx * BK + i
+                        dist = qi - ki
+                        if (d_min < R_EXT) and (dist >= 0) and (dist < R_EXT) and (qi < N):
+                            rel_tile_s[j, i] = REL[
+                                b, h, T.min(N - 1, qi), T.max(0, T.min(R_EXT - 1, dist))
+                            ]
+                        else:
+                            rel_tile_s[j, i] = T.cast(0.0, "bfloat16")
                 for i, j in T.Parallel(BK, BQ):
                     qi = qt * BQ + j
                     ki = bx * BK + i
@@ -1307,24 +1328,18 @@ def _tl_flash_gqa_bwd_dkdv_k(
                     if has_doc:
                         cond = cond and ((doc_q_s[j] >> 1) == (doc_k_s[i] >> 1))
                     if h_r1:
-                        rel_v = T.if_then_else(
-                            (dist >= 0) and (dist < R_EXT) and (qi < N),
-                            T.cast(
-                                REL[b, h, T.min(N - 1, qi), T.max(0, T.min(R_EXT - 1, dist))],
-                                "float32",
-                            )
-                            * LOG2E,
-                            0.0,
+                        score[i, j] = (
+                            score[i, j] * scale_log2e
+                            + T.cast(rel_tile_s[j, i], "float32") * LOG2E
                         )
-                        sc = score[i, j] * scale_log2e + rel_v - lse_s[j]
+                        sc = score[i, j] - lse_s[j]
                     elif h_r2:
                         score[i, j] *= scale
-                        if (dist >= 0) and (dist < R_EXT) and (qi < N):
+                        if (d_min < R_EXT) and (dist >= 0) and (dist < R_EXT) and (qi < N):
                             d_cl = T.max(0, T.min(R_EXT - 1, dist))
                             for r in T.unroll(16):
-                                score[i, j] += T.cast(qr_s[j, r], "float32") * T.cast(
-                                    RPROJ[d_cl, r], "float32"
-                                )
+                                rp_v = rp_s[d_cl, r] if use_rp_smem else RPROJ[d_cl, r]
+                                score[i, j] += T.cast(qr_s[j, r], "float32") * T.cast(rp_v, "float32")
                         sc = score[i, j] * LOG2E - lse_s[j]
                     else:
                         sc = score[i, j] * scale_log2e - lse_s[j]
@@ -1407,32 +1422,37 @@ def _tl_flash_gqa_bwd_dq_k(
     stages=2,
     threads=128,
     tcgen05: int = 0,
+    dense_rel_grad: int = 0,
 ):
     W = min(N, N if W == 0 else W)
     LOG2E = 1.4426950408889634
     G = HQ // HK
     NT_Q = (N + BQ - 1) // BQ
     scale_log2e = scale * LOG2E
-    h_r1 = 1 if has_sink_rel == 1 else 0
-    h_r2 = 1 if has_sink_rel == 2 else 0
+    read_rel = 1 if has_sink_rel in (1, 3) else 0
+    read_fact = 1 if has_sink_rel == 2 else 0
+    write_drel = int(has_sink_rel == 1 or (has_sink_rel == 2 and dense_rel_grad))
+    fused_dqr = int(has_sink_rel == 3 or (has_sink_rel == 2 and not dense_rel_grad))
+    need_qr = int(read_fact or fused_dqr)
+    use_rp_smem = 1 if (read_fact and (R_EXT <= 512 or not tcgen05)) else 0
 
     @T.prim_func
     def main(
         Q: T.Tensor([B, N, HQ, D], T.bfloat16),
         K: T.Tensor([B, N, HK, D], T.bfloat16),
         V: T.Tensor([B, N, HK, D], T.bfloat16),
-        REL: T.Tensor([B if h_r1 else 1, HQ if h_r1 else 1, N if h_r1 else 1, R_EXT if h_r1 else 1], T.bfloat16),
-        QR: T.Tensor([B if h_r2 else 1, N if h_r2 else 1, HQ if h_r2 else 1, 16 if h_r2 else 1], T.bfloat16),
-        RPROJ: T.Tensor([R_EXT if h_r2 else 1, 16 if h_r2 else 1], T.bfloat16),
+        REL: T.Tensor([B if read_rel else 1, HQ if read_rel else 1, N if read_rel else 1, R_EXT if read_rel else 1], T.bfloat16),
+        QR: T.Tensor([B if need_qr else 1, N if need_qr else 1, HQ if need_qr else 1, 16 if need_qr else 1], T.bfloat16),
+        RPROJ: T.Tensor([R_EXT if need_qr else 1, 16 if need_qr else 1], T.bfloat16),
         DO: T.Tensor([B, N, HQ, D], T.bfloat16),
         LSE: T.Tensor([B, N, HQ], T.float32),
         Delta: T.Tensor([B, HQ, N], T.float32),
         DOC_ID: T.Tensor([B if has_doc else 1, N if has_doc else 1], T.int32),
         Q_MIN_KT: T.Tensor([B if has_doc else 1, NT_Q if has_doc else 1], T.int32),
         DQ: T.Tensor([B, N, HQ, D], T.bfloat16),
-        DREL: T.Tensor([B if h_r1 else 1, HQ if h_r1 else 1, N if h_r1 else 1, R_EXT if h_r1 else 1], T.bfloat16),
-        DQR: T.Tensor([B if h_r2 else 1, N if h_r2 else 1, HQ if h_r2 else 1, 16 if h_r2 else 1], T.bfloat16),
-        DRPROJ: T.Tensor([(B * HQ) if h_r2 else 1, R_EXT if h_r2 else 1, 16 if h_r2 else 1], T.float32),
+        DREL: T.Tensor([B if write_drel else 1, HQ if write_drel else 1, N if write_drel else 1, R_EXT if write_drel else 1], T.bfloat16),
+        DQR: T.Tensor([B if fused_dqr else 1, N if fused_dqr else 1, HQ if fused_dqr else 1, 16 if fused_dqr else 1], T.bfloat16),
+        DRPROJ: T.Tensor([(B * HQ) if fused_dqr else 1, R_EXT if fused_dqr else 1, 16 if fused_dqr else 1], T.float32),
     ):
         with T.Kernel(T.ceildiv(N, BQ), HQ, B, threads=threads) as (by, h, b):
             hk = h // G
@@ -1440,9 +1460,10 @@ def _tl_flash_gqa_bwd_dq_k(
             do_s = T.alloc_shared([BQ, D], T.bfloat16)
             k_s = T.alloc_shared([BK, D], T.bfloat16)
             v_s = T.alloc_shared([BK, D], T.bfloat16)
-            qr_s = T.alloc_shared([BQ if h_r2 else 1, 16 if h_r2 else 1], T.bfloat16)
-            dqr_f = T.alloc_fragment([BQ if h_r2 else 1, 16 if h_r2 else 1], T.float32)
-            drp_f = T.alloc_fragment([(BQ + BK) if h_r2 else 1, 16 if h_r2 else 1], T.float32)
+            qr_s = T.alloc_shared([BQ if need_qr else 1, 16 if need_qr else 1], T.bfloat16)
+            rp_s = T.alloc_shared([R_EXT if use_rp_smem else 1, 16 if use_rp_smem else 1], T.bfloat16)
+            dqr_f = T.alloc_fragment([BQ if fused_dqr else 1, 16 if fused_dqr else 1], T.float32)
+            drp_f = T.alloc_fragment([(BQ + BK) if fused_dqr else 1, 16 if fused_dqr else 1], T.float32)
             lse_s = T.alloc_shared([BQ], T.float32)
             delta_s = T.alloc_shared([BQ], T.float32)
             rel_s = T.alloc_shared([BQ if has_sink_rel else 1, BK if has_sink_rel else 1], T.bfloat16)
@@ -1464,8 +1485,11 @@ def _tl_flash_gqa_bwd_dq_k(
             dq = T.alloc_fragment([BQ, D], T.float32)
             T.copy(Q[b, by * BQ : (by + 1) * BQ, h, :], q_s)
             T.copy(DO[b, by * BQ : (by + 1) * BQ, h, :], do_s)
-            if h_r2:
+            if need_qr:
                 T.copy(QR[b, by * BQ : (by + 1) * BQ, h, :], qr_s)
+                if use_rp_smem:
+                    T.copy(RPROJ[:, :], rp_s)
+            if fused_dqr:
                 T.fill(dqr_f, 0.0)
             T.copy(LSE[b, by * BQ : (by + 1) * BQ, h], lse_s)
             T.copy(Delta[b, h, by * BQ : (by + 1) * BQ], delta_s)
@@ -1497,25 +1521,24 @@ def _tl_flash_gqa_bwd_dq_k(
                     cond = (dist >= 0) and (dist < W) and (qi < N)
                     if has_doc:
                         cond = cond and ((doc_q_s[i] >> 1) == (doc_k_s[j] >> 1))
-                    if h_r1:
-                        rel_v = T.if_then_else(
-                            (dist >= 0) and (dist < R_EXT) and (qi < N),
-                            T.cast(
-                                REL[b, h, T.min(N - 1, qi), T.max(0, T.min(R_EXT - 1, dist))],
-                                "float32",
+                    if read_rel:
+                        score[i, j] *= scale_log2e
+                        if (d_base < R_EXT) and (dist >= 0) and (dist < R_EXT) and (qi < N):
+                            score[i, j] += (
+                                T.cast(
+                                    REL[b, h, T.min(N - 1, qi), T.max(0, T.min(R_EXT - 1, dist))],
+                                    "float32",
+                                )
+                                * LOG2E
                             )
-                            * LOG2E,
-                            0.0,
-                        )
-                        sc = score[i, j] * scale_log2e + rel_v - lse_s[i]
-                    elif h_r2:
+                        sc = score[i, j] - lse_s[i]
+                    elif read_fact:
                         score[i, j] *= scale
-                        if (dist >= 0) and (dist < R_EXT) and (qi < N):
+                        if (d_base < R_EXT) and (dist >= 0) and (dist < R_EXT) and (qi < N):
                             d_cl = T.max(0, T.min(R_EXT - 1, dist))
                             for r in T.unroll(16):
-                                score[i, j] += T.cast(qr_s[i, r], "float32") * T.cast(
-                                    RPROJ[d_cl, r], "float32"
-                                )
+                                rp_v = rp_s[d_cl, r] if use_rp_smem else RPROJ[d_cl, r]
+                                score[i, j] += T.cast(qr_s[i, r], "float32") * T.cast(rp_v, "float32")
                         sc = score[i, j] * LOG2E - lse_s[i]
                     else:
                         sc = score[i, j] * scale_log2e - lse_s[i]
@@ -1534,7 +1557,7 @@ def _tl_flash_gqa_bwd_dq_k(
                             ds_s[i, j] = T.cast(ds_val, "bfloat16")
                         else:
                             ds[i, j] = ds_val
-                        if h_r1:
+                        if write_drel:
                             rel_s[i, BK - 1 - j] = T.cast(dl_val, "bfloat16")
                         else:
                             rel_s[i, j] = T.cast(
@@ -1559,24 +1582,25 @@ def _tl_flash_gqa_bwd_dq_k(
                             ds_s[i, j] = T.cast(ds_val, "bfloat16")
                         else:
                             ds[i, j] = ds_val
-                if h_r1:
+                if write_drel:
                     for i, c in T.Parallel(BQ, BK):
                         qi = by * BQ + i
                         dist = d_base + i + c
-                        if (dist >= 0) and (dist < R_EXT) and (dist < W) and (qi < N):
+                        if (d_base < R_EXT) and (dist >= 0) and (dist < R_EXT) and (dist < W) and (qi < N):
                             DREL[b, h, qi, dist] = rel_s[i, c]
-                elif h_r2:
+                elif fused_dqr:
                     for i, r in T.Parallel(BQ, 16):
-                        for j in T.serial(BK):
-                            d_ij = by * BQ + i - (kt * BK + j)
-                            if (d_ij >= 0) and (d_ij < R_EXT):
-                                dqr_f[i, r] += T.cast(rel_s[i, j], "float32") * T.cast(
-                                    RPROJ[T.max(0, T.min(R_EXT - 1, d_ij)), r], "float32"
-                                )
+                        if d_base < R_EXT:
+                            for j in T.serial(BK):
+                                d_ij = by * BQ + i - (kt * BK + j)
+                                if (d_ij >= 0) and (d_ij < R_EXT):
+                                    d_cl = T.max(0, T.min(R_EXT - 1, d_ij))
+                                    rp_v = rp_s[d_cl, r] if use_rp_smem else RPROJ[d_cl, r]
+                                    dqr_f[i, r] += T.cast(rel_s[i, j], "float32") * T.cast(rp_v, "float32")
                     T.fill(drp_f, 0.0)
                     for c, r in T.Parallel(BQ + BK, 16):
                         d_idx = d_base + c
-                        if (d_idx >= 0) and (d_idx < R_EXT) and (d_idx < W):
+                        if (d_base < R_EXT) and (d_idx >= 0) and (d_idx < R_EXT) and (d_idx < W):
                             i0 = T.max(0, c - BK + 1)
                             i1 = T.min(BQ, c + 1)
                             for ii in T.serial(i0, i1):
@@ -1598,11 +1622,29 @@ def _tl_flash_gqa_bwd_dq_k(
             else:
                 T.copy(dq, dq_s)
                 T.copy(dq_s, DQ[b, by * BQ : (by + 1) * BQ, h, :])
-            if h_r2:
+            if fused_dqr:
                 T.copy(dqr_f, qr_s)
                 T.copy(qr_s, DQR[b, by * BQ : (by + 1) * BQ, h, :])
 
     return main
+
+
+def _use_dense_rel_bias(q: torch.Tensor, qr: torch.Tensor, rproj: torch.Tensor) -> bool:
+    r_ext = int(rproj.shape[1])
+    total = int(q.shape[0]) * int(q.shape[1]) * int(q.shape[2]) * r_ext
+    return (
+        int(qr.shape[-1]) == 16
+        and int(rproj.shape[0]) == 16
+        and r_ext > 0
+        and (r_ext % 16) == 0
+        and r_ext <= 2048
+        and total <= 1_073_741_824  # < INT32_MAX, <= 2 GiB transient BF16
+    )
+
+
+def _use_dense_rel_grad(q: torch.Tensor, qr: torch.Tensor, rproj: torch.Tensor, window: int) -> bool:
+    r_ext = int(rproj.shape[1])
+    return _use_dense_rel_bias(q, qr, rproj) and (int(window) == 0 or int(window) >= r_ext)
 
 
 def _flash_gqa_fwd_impl(q, k, v, rel, sinks, doc_id, window: int, scale: float):
@@ -1613,13 +1655,22 @@ def _flash_gqa_fwd_impl(q, k, v, rel, sinks, doc_id, window: int, scale: float):
     has_doc = int(doc_id is not None)
     r_ext = int(rel[1].shape[-1] if is_fact else rel.shape[-1]) if has_rel else 1
     d_bf = _dummy_tensor(q.device, torch.bfloat16, (1, 1, 1, 1))
-    rel_t = d_bf if has_rel != 1 else rel.contiguous()
-    qr_t = rel[0].contiguous() if has_rel == 2 else d_bf
-    rp_t = (
-        rel[1].to(torch.bfloat16).t().contiguous()
-        if has_rel == 2
-        else _dummy_tensor(q.device, torch.bfloat16, (1, 1))
-    )
+    if is_fact and _use_dense_rel_bias(q, rel[0], rel[1]):
+        qr_c = rel[0].contiguous()
+        rp_bf = rel[1].to(torch.bfloat16).contiguous()
+        rel_t = torch.mm(qr_c.transpose(1, 2).reshape(-1, 16), rp_bf).view(b, h, n, r_ext)
+        kern_has_rel = 1
+        qr_t = d_bf
+        rp_t = _dummy_tensor(q.device, torch.bfloat16, (1, 1))
+    else:
+        kern_has_rel = has_rel
+        rel_t = d_bf if has_rel != 1 else rel.contiguous()
+        qr_t = rel[0].contiguous() if has_rel == 2 else d_bf
+        rp_t = (
+            rel[1].to(torch.bfloat16).t().contiguous()
+            if has_rel == 2
+            else _dummy_tensor(q.device, torch.bfloat16, (1, 1))
+        )
     sink_t = (
         sinks.float().contiguous()
         if has_rel
@@ -1647,12 +1698,12 @@ def _flash_gqa_fwd_impl(q, k, v, rel, sinks, doc_id, window: int, scale: float):
     else:
         doc_p = q_min_kt = _dummy_tensor(q.device, torch.int32, (1, 1))
     return _tl_flash_gqa_fwd_k(
-        b, n, h, hk, d, int(window), r_ext, float(scale), has_rel, has_doc,
+        b, n, h, hk, d, int(window), r_ext, float(scale), kern_has_rel, has_doc,
         BQ=bq, BN=bn, threads=thr, tcgen05=use_tc5,
     )(q.contiguous(), k.contiguous(), v.contiguous(), rel_t, qr_t, rp_t, sink_t, doc_p, q_min_kt)
 
 
-def _flash_gqa_bwd_impl(q, k, v, rel, sinks, out, lse, do, doc_id, window: int, scale: float):
+def _flash_gqa_bwd_impl(q, k, v, rel, sinks, out, lse, do, doc_id, window: int, scale: float, dense_rel_grad=False):
     b, n, h, d = q.shape
     hk = k.shape[2]
     is_fact = isinstance(rel, tuple)
@@ -1661,13 +1712,22 @@ def _flash_gqa_bwd_impl(q, k, v, rel, sinks, out, lse, do, doc_id, window: int, 
     r_ext = int(rel[1].shape[-1] if is_fact else rel.shape[-1]) if has_rel else 1
     qc, kc, vc, doc_bf = q.contiguous(), k.contiguous(), v.contiguous(), do.to(torch.bfloat16).contiguous()
     d_bf = _dummy_tensor(q.device, torch.bfloat16, (1, 1, 1, 1))
-    rel_t = rel.contiguous() if has_rel == 1 else d_bf
+    dummy_rp = _dummy_tensor(q.device, torch.bfloat16, (1, 1))
     qr_t = rel[0].contiguous() if has_rel == 2 else d_bf
     rp_t = (
         rel[1].to(torch.bfloat16).t().contiguous()
         if has_rel == 2
-        else _dummy_tensor(q.device, torch.bfloat16, (1, 1))
+        else dummy_rp
     )
+    dkdv_has_rel = has_rel
+    if is_fact and _use_dense_rel_bias(q, rel[0], rel[1]):
+        oriented = qr_t.transpose(1, 2).reshape(-1, 16)
+        rel_t = torch.mm(oriented, rel[1].to(torch.bfloat16).contiguous()).view(b, h, n, r_ext)
+        dq_has_rel = 1 if dense_rel_grad else 3
+    else:
+        oriented = None
+        rel_t = rel.contiguous() if has_rel == 1 else d_bf
+        dq_has_rel = has_rel
     if has_rel:
         delta, dsink = _tl_ink2_delta_dsink_k(b, n, h, d)(
             out.contiguous(), doc_bf, sinks.float().contiguous(), lse.float().contiguous()
@@ -1697,27 +1757,61 @@ def _flash_gqa_bwd_impl(q, k, v, rel, sinks, out, lse, do, doc_id, window: int, 
     else:
         doc_p = q_min_kt = k_end_qt = _dummy_tensor(q.device, torch.int32, (1, 1))
     dk, dv = _tl_flash_gqa_bwd_dkdv_k(
-        b, n, h, hk, d, int(window), r_ext, float(scale), has_rel, has_doc,
+        b, n, h, hk, d, int(window), r_ext, float(scale), dkdv_has_rel, has_doc,
         BK=dkdv_bk, BQ=64, stages=dkdv_st, threads=dkdv_thr, tcgen05=use_tc5,
-    )(qc, kc, vc, rel_t, qr_t, rp_t, doc_bf, lse.float().contiguous(), delta, doc_p, k_end_qt)
+    )(
+        qc,
+        kc,
+        vc,
+        rel_t if dkdv_has_rel == 1 else d_bf,
+        d_bf if dkdv_has_rel == 1 else qr_t,
+        dummy_rp if dkdv_has_rel == 1 else rp_t,
+        doc_bf,
+        lse.float().contiguous(),
+        delta,
+        doc_p,
+        k_end_qt,
+    )
     dq = torch.empty_like(qc)
     drel = d_bf
     dqr = d_bf
     drp = _dummy_tensor(q.device, torch.float32, (1, 1, 1))
-    if has_rel == 1:
+    if has_rel == 1 or (has_rel == 2 and dense_rel_grad):
         if (not has_doc) and (int(window) == 0 or int(window) >= r_ext):
-            drel = torch.empty_like(rel_t)
+            drel = q.new_empty((b, h, n, r_ext))
             drel[:, :, : min(n, r_ext), :].zero_()
         else:
-            drel = torch.zeros_like(rel_t)
+            drel = q.new_zeros((b, h, n, r_ext))
     elif has_rel == 2:
         dqr = torch.empty_like(qr_t)
         drp = torch.zeros((b * h, r_ext, 16), device=q.device, dtype=torch.float32)
     _tl_flash_gqa_bwd_dq_k(
-        b, n, h, hk, d, int(window), r_ext, float(scale), has_rel, has_doc,
-        BQ=dq_bq, BK=64, stages=dq_st, threads=dq_thr, tcgen05=use_tc5,
-    )(qc, kc, vc, rel_t, qr_t, rp_t, doc_bf, lse.float().contiguous(), delta, doc_p, q_min_kt, dq, drel, dqr, drp)
-    if has_rel == 2:
+        b, n, h, hk, d, int(window), r_ext, float(scale), dq_has_rel, has_doc,
+        BQ=dq_bq, BK=64, stages=dq_st, threads=dq_thr, tcgen05=use_tc5, dense_rel_grad=int(dense_rel_grad),
+    )(
+        qc,
+        kc,
+        vc,
+        rel_t if dq_has_rel in (1, 3) else d_bf,
+        d_bf if dq_has_rel == 1 else qr_t,
+        dummy_rp if dq_has_rel == 1 else rp_t,
+        doc_bf,
+        lse.float().contiguous(),
+        delta,
+        doc_p,
+        q_min_kt,
+        dq,
+        drel,
+        dqr,
+        drp,
+    )
+    if has_rel == 2 and dense_rel_grad:
+        rows = drel.view(-1, r_ext)
+        if oriented is None:
+            oriented = qr_t.transpose(1, 2).reshape(-1, 16)
+        dqr = torch.mm(rows, rp_t).view(b, h, n, 16).transpose(1, 2).contiguous()
+        drp = torch.mm(oriented.t(), rows, out_dtype=torch.float32)
+    elif has_rel == 2:
         drp = drp.sum(dim=0).t().contiguous()
     return dq, dk, dv, ((dqr, drp) if has_rel == 2 else (drel if has_rel == 1 else None)), dsink
 
@@ -1947,8 +2041,10 @@ def _inkling2_rel_attn_bwd_op(
         or qr.shape[-1] != 16
     ):
         return _ink2_rel_bwd_ref(q, k, v, qr, rproj, sinks, do, window, scale)
+    dense_rel_grad = _use_dense_rel_grad(q, qr, rproj, int(window))
     dq, dk, dv, d_tup, dsink = _flash_gqa_bwd_impl(
-        q, k, v, (qr, rproj), sinks, out, lse, do, None, int(window), float(scale)
+        q, k, v, (qr, rproj), sinks, out, lse, do, None, int(window), float(scale),
+        dense_rel_grad=dense_rel_grad,
     )
     return dq, dk, dv, d_tup[0], d_tup[1].to(rproj.dtype), dsink.to(sinks.dtype)
 
@@ -1984,8 +2080,10 @@ class _Inkling2RelDocFn(torch.autograd.Function):
     def backward(ctx, do):
         q, k, v, qr, rproj, sinks, out, lse, doc_id = ctx.saved_tensors
         win, sc = ctx.cfg
+        dense_rel_grad = _use_dense_rel_grad(q, qr, rproj, win)
         dq, dk, dv, d_tup, dsink = _flash_gqa_bwd_impl(
-            q, k, v, (qr, rproj), sinks, out, lse, do, doc_id, win, sc
+            q, k, v, (qr, rproj), sinks, out, lse, do, doc_id, win, sc,
+            dense_rel_grad=dense_rel_grad,
         )
         return dq, dk, dv, d_tup[0], d_tup[1].to(rproj.dtype), dsink.to(sinks.dtype), None, None, None
 
@@ -2005,25 +2103,529 @@ def inkling2_attention(
 ) -> torch.Tensor:
     """Unified Inkling-2 relative+sink Flash-GQA wrapper with optional factored rel and doc_id."""
     if qr is not None and rproj is not None:
-        if (
-            doc_id is not None
-            and q.is_cuda
+        eligible = (
+            q.is_cuda
             and q.dtype == torch.bfloat16
-            and q.shape[1] % 64 == 0
+            and (q.shape[1] % 64 == 0)
             and q.shape[-1] in (64, 128)
             and qr.shape[-1] == 16
-        ):
-            return _Inkling2RelDocFn.apply(q, k, v, qr, rproj, sinks, doc_id, int(window), float(scale))
-        if doc_id is not None:
+        )
+        if not eligible:
             return _ink2_attn_ref_fwd(
                 q, k, v, (qr @ rproj.to(qr.dtype)).transpose(1, 2), sinks, int(window), float(scale), doc_id=doc_id
             )[0]
+        if doc_id is not None:
+            return _Inkling2RelDocFn.apply(q, k, v, qr, rproj, sinks, doc_id, int(window), float(scale))
         return _inkling2_rel_attn_op(q, k, v, qr, rproj, sinks, int(window), float(scale))[0]
     if rel is None:
         raise ValueError("inkling2_attention requires either rel or (qr, rproj)")
+    eligible = q.is_cuda and q.dtype == torch.bfloat16 and (q.shape[1] % 64 == 0) and q.shape[-1] in (64, 128)
+    if not eligible:
+        return _ink2_attn_ref_fwd(q, k, v, rel, sinks, int(window), float(scale), doc_id=doc_id)[0]
     if doc_id is not None:
         return _ink2_attn_ref_fwd(q, k, v, rel, sinks, int(window), float(scale), doc_id=doc_id)[0]
     return _inkling2_attn_op(q, k, v, rel, sinks, int(window), float(scale))[0]
+
+
+_LOG2E = 1.4426950408889634
+_NEG_LARGE = -1e9
+
+
+def merge_lse_partials_with_sink(
+    partials_out: list[torch.Tensor],
+    partials_max: list[torch.Tensor],
+    partials_sum: list[torch.Tensor],
+    sinks: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Combine unnormalized LSE partials `(u_i, m_i_log2, z_i)` with single-count sink."""
+    if not partials_out:
+        raise ValueError("merge_lse_partials_with_sink requires at least one partial")
+    u_stack = torch.stack([p.float() for p in partials_out], dim=0)
+    m_stack = torch.stack([p.float() for p in partials_max], dim=0)
+    z_stack = torch.stack([p.float() for p in partials_sum], dim=0)
+    has_val = z_stack > 0.0
+    m_eff = torch.where(has_val, m_stack, torch.full_like(m_stack, _NEG_LARGE))
+    g_max = m_eff.amax(dim=0)
+    if sinks is not None:
+        sink_log2 = sinks.float() * _LOG2E
+        g_max = torch.maximum(g_max, sink_log2)
+    else:
+        sink_log2 = None
+    w = torch.where(has_val, torch.exp2(m_eff - g_max.unsqueeze(0)), torch.zeros_like(z_stack))
+    num = (u_stack * w.unsqueeze(-1)).sum(dim=0)
+    den = (z_stack * w).sum(dim=0)
+    if sink_log2 is not None:
+        den = den + torch.exp2(sink_log2 - g_max)
+    return num / den.clamp_min(1e-30).unsqueeze(-1)
+
+
+@tilelang.jit(pass_configs=_FAST_MATH)
+def _tl_ink2_decode_split_k(
+    HQ: int,
+    HK: int,
+    D: int,
+    R_EXT: int,
+    TQ: int,
+    M_ROWS: int,
+    HAS_KPOS: int,
+    HAS_WINDOW: int,
+    WINDOW: int,
+    SCALE: float,
+    BN: int = 64,
+    threads: int = 32,
+    stages: int = 1,
+):
+    G = HQ // HK
+    ROWS = TQ * G
+    LOG2E = 1.4426950408889634
+    B, KV_CAP, SPLITS = T.dynamic("B, KV_CAP, SPLITS")
+
+    @T.prim_func
+    def main(
+        Q: T.Tensor([B, TQ, HQ, D], T.bfloat16),
+        K: T.Tensor([B, KV_CAP, HK, D], T.bfloat16),
+        V: T.Tensor([B, KV_CAP, HK, D], T.bfloat16),
+        REL_BIAS: T.Tensor([B, TQ, HQ, R_EXT], T.bfloat16),
+        POSITIONS: T.Tensor([B, TQ], T.int32),
+        VALID_LEN: T.Tensor([B], T.int32),
+        KPOS: T.Tensor([B if HAS_KPOS else 1, KV_CAP if HAS_KPOS else 1], T.int32),
+        OUT_UNNORM: T.Tensor([SPLITS, B, TQ, HQ, D], T.float32),
+        MAX_LOG2: T.Tensor([SPLITS, B, TQ, HQ], T.float32),
+        SUM_EXP2: T.Tensor([SPLITS, B, TQ, HQ], T.float32),
+    ):
+        with T.Kernel(B, HK, SPLITS, threads=threads) as (b, g, split):
+            q_s = T.alloc_shared([M_ROWS, D], T.bfloat16)
+            k_s = T.alloc_shared([BN, D], T.bfloat16)
+            v_s = T.alloc_shared([BN, D], T.bfloat16)
+            score = T.alloc_fragment([M_ROWS, BN], T.float32)
+            prob = T.alloc_fragment([M_ROWS, BN], T.bfloat16)
+            acc = T.alloc_fragment([M_ROWS, D], T.float32)
+            rowmax = T.alloc_fragment([M_ROWS], T.float32)
+            rowsum = T.alloc_fragment([M_ROWS], T.float32)
+            mx = T.alloc_fragment([M_ROWS], T.float32)
+            old_mx = T.alloc_fragment([M_ROWS], T.float32)
+            z = T.alloc_fragment([M_ROWS], T.float32)
+
+            vlen = T.min(KV_CAP, T.max(0, VALID_LEN[b]))
+            split_len = T.max(BN, T.ceildiv(vlen, SPLITS))
+            lo = split * split_len
+            hi = T.min(vlen - 1, (split + 1) * split_len - 1)
+            for r, d in T.Parallel(M_ROWS, D):
+                q_s[r, d] = T.if_then_else(
+                    r < ROWS,
+                    Q[b, T.min(TQ - 1, r // G), g * G + T.min(G - 1, r % G), d],
+                    0,
+                )
+            T.clear(acc)
+            T.clear(z)
+            T.fill(mx, -1e9)
+            n_tiles = T.if_then_else(hi >= lo, T.ceildiv(hi - lo + 1, BN), 0)
+            for tile in T.Pipelined(n_tiles, num_stages=stages):
+                for k_idx, d in T.Parallel(BN, D):
+                    key = T.min(lo + tile * BN + k_idx, hi)
+                    k_s[k_idx, d] = K[b, key, g, d]
+                    v_s[k_idx, d] = V[b, key, g, d]
+                T.clear(score)
+                T.gemm(q_s, k_s, score, transpose_B=True, policy=T.GemmWarpPolicy.FullRow)
+                for r, k_idx in T.Parallel(M_ROWS, BN):
+                    key = lo + tile * BN + k_idx
+                    tq = T.min(TQ - 1, r // G)
+                    jh = T.min(G - 1, r % G)
+                    h = g * G + jh
+                    pos = POSITIONS[b, tq]
+                    kpos = KPOS[b, T.min(key, KV_CAP - 1)] if HAS_KPOS else key
+                    dist = pos - kpos
+                    ok = (r < ROWS) and (key <= hi) and (dist >= 0)
+                    if HAS_WINDOW:
+                        ok = ok and (dist < WINDOW)
+                    rb = (
+                        T.cast(REL_BIAS[b, tq, h, T.max(0, T.min(R_EXT - 1, dist))], "float32")
+                        if R_EXT > 0
+                        else 0.0
+                    )
+                    bias = T.if_then_else(ok and (dist < R_EXT), rb, 0.0)
+                    score[r, k_idx] = T.if_then_else(ok, (score[r, k_idx] * SCALE + bias) * LOG2E, -1e9)
+                T.reduce_max(score, rowmax, dim=1)
+                T.copy(mx, old_mx)
+                for r in T.Parallel(M_ROWS):
+                    mx[r] = T.if_then_else(r < ROWS, T.max(old_mx[r], rowmax[r]), -1e9)
+                for r, k_idx in T.Parallel(M_ROWS, BN):
+                    ok_elem = (score[r, k_idx] > -1e8) and (mx[r] > -1e8)
+                    score[r, k_idx] = T.if_then_else(ok_elem, T.exp2(score[r, k_idx] - mx[r]), 0.0)
+                T.reduce_sum(score, rowsum, dim=1)
+                for r in T.Parallel(M_ROWS):
+                    scale_prev = T.if_then_else((old_mx[r] > -1e8) and (mx[r] > -1e8), T.exp2(old_mx[r] - mx[r]), 0.0)
+                    z[r] = z[r] * scale_prev + rowsum[r]
+                for r, d in T.Parallel(M_ROWS, D):
+                    scale_prev = T.if_then_else((old_mx[r] > -1e8) and (mx[r] > -1e8), T.exp2(old_mx[r] - mx[r]), 0.0)
+                    acc[r, d] = acc[r, d] * scale_prev
+                T.copy(score, prob)
+                T.gemm(prob, v_s, acc, policy=T.GemmWarpPolicy.FullRow)
+            for r, d in T.Parallel(M_ROWS, D):
+                if r < ROWS:
+                    OUT_UNNORM[split, b, r // G, g * G + (r % G), d] = acc[r, d]
+            for r in T.Parallel(M_ROWS):
+                if r < ROWS:
+                    MAX_LOG2[split, b, r // G, g * G + (r % G)] = T.if_then_else(z[r] > 0.0, mx[r], -1e9)
+                    SUM_EXP2[split, b, r // G, g * G + (r % G)] = z[r]
+
+    return main
+
+
+def _decode_row_tile(rows: int) -> tuple[int, int]:
+    """Select power-of-two warp-aligned rows (`M_ROWS`, 16/warp) and threads for SM103 decode."""
+    warps = 1 << max(((rows + 15) // 16) - 1, 0).bit_length()
+    return 16 * warps, 32 * warps
+
+
+def _ink2_decode_ref(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    rel_bias: torch.Tensor,
+    positions: torch.Tensor,
+    *,
+    key_positions: torch.Tensor | None = None,
+    valid_len: torch.Tensor | int | None = None,
+    window: int = 0,
+    scale: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    b, tq, hq, d = q.shape
+    hk = k_cache.shape[2]
+    g = hq // hk
+    kv_cap = k_cache.shape[1]
+    r_ext = rel_bias.shape[-1]
+    if valid_len is None:
+        vlen_t = torch.full((b,), kv_cap, device=q.device, dtype=torch.int32)
+        n_eff = kv_cap
+    elif isinstance(valid_len, int):
+        vlen_t = torch.full((b,), int(valid_len), device=q.device, dtype=torch.int32)
+        n_eff = min(kv_cap, int(valid_len))
+    else:
+        vlen_t = valid_len.to(device=q.device, dtype=torch.int32)
+        n_eff = min(kv_cap, int(vlen_t.max().item())) if b > 0 else 0
+    if n_eff <= 0:
+        return (
+            torch.zeros((b, tq, hq, d), device=q.device, dtype=torch.float32),
+            torch.full((b, tq, hq), _NEG_LARGE, device=q.device, dtype=torch.float32),
+            torch.zeros((b, tq, hq), device=q.device, dtype=torch.float32),
+        )
+    k_sl = k_cache[:, :n_eff].repeat_interleave(g, dim=2).transpose(1, 2).float()
+    v_sl = v_cache[:, :n_eff].repeat_interleave(g, dim=2).transpose(1, 2).float()
+    scores = torch.matmul(q.transpose(1, 2).float(), k_sl.transpose(2, 3)) * float(scale)
+    kpos = (
+        key_positions[:, :n_eff].to(device=q.device, dtype=torch.int32)
+        if key_positions is not None
+        else torch.arange(n_eff, device=q.device, dtype=torch.int32)[None].expand(b, -1)
+    )
+    kidx = torch.arange(n_eff, device=q.device, dtype=torch.int32)[None, None, None, :]
+    dist = positions.to(torch.int32)[:, None, :, None] - kpos[:, None, None, :]
+    valid = (kidx < vlen_t[:, None, None, None]) & (dist >= 0)
+    if window > 0:
+        valid = valid & (dist < int(window))
+    if r_ext > 0:
+        rb = rel_bias.transpose(1, 2).float().gather(
+            -1, dist.clamp(0, r_ext - 1).expand(b, hq, tq, n_eff)
+        )
+        scores = scores + torch.where(valid & (dist < r_ext), rb, torch.zeros_like(rb))
+    scores_log2 = torch.where(valid, scores * _LOG2E, torch.full_like(scores, _NEG_LARGE))
+    row_has = valid.any(dim=-1)
+    max_log2 = torch.where(row_has, scores_log2.amax(dim=-1), torch.full((b, hq, tq), _NEG_LARGE, device=q.device))
+    w = torch.where(valid & row_has.unsqueeze(-1), torch.exp2(scores_log2 - max_log2.unsqueeze(-1)), torch.zeros_like(scores_log2))
+    sum_exp2 = w.sum(dim=-1)
+    u = torch.matmul(w, v_sl)
+    return (
+        u.transpose(1, 2).contiguous(),
+        max_log2.transpose(1, 2).contiguous(),
+        sum_exp2.transpose(1, 2).contiguous(),
+    )
+
+
+_DEVICE_SM_COUNT_CACHE: dict[int, int] = {}
+
+
+def _cached_sm_count(device: torch.device) -> int:
+    idx = 0 if device.index is None else int(device.index)
+    sm = _DEVICE_SM_COUNT_CACHE.get(idx)
+    if sm is None:
+        sm = int(torch.cuda.get_device_properties(device).multi_processor_count)
+        _DEVICE_SM_COUNT_CACHE[idx] = sm
+    return sm
+
+
+def inkling2_decode_attention(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    rel_bias: torch.Tensor,
+    sinks: torch.Tensor | None,
+    positions: torch.Tensor,
+    *,
+    key_positions: torch.Tensor | None = None,
+    valid_len: torch.Tensor | int | None = None,
+    max_valid_len: int | None = None,
+    window: int = 0,
+    scale: float,
+    num_splits: int = 0,
+    include_sink: bool = True,
+    return_lse_partials: bool = False,
+):
+    """Split-KV & token-batched Inkling-2 decode attention (TileLang SM103/CUDA with PyTorch fallback)."""
+    b, tq, hq, d = q.shape
+    hk = k_cache.shape[2]
+    kv_cap = k_cache.shape[1]
+    if valid_len is None:
+        vlen_t = torch.full((b,), kv_cap, device=q.device, dtype=torch.int32)
+        max_vlen = kv_cap
+    elif isinstance(valid_len, int):
+        vlen_t = torch.full((b,), int(valid_len), device=q.device, dtype=torch.int32)
+        max_vlen = min(kv_cap, int(valid_len))
+    else:
+        vlen_t = (
+            valid_len
+            if (valid_len.device == q.device and valid_len.dtype == torch.int32 and valid_len.is_contiguous())
+            else valid_len.to(device=q.device, dtype=torch.int32).contiguous()
+        )
+        if max_valid_len is not None:
+            max_vlen = min(kv_cap, int(max_valid_len)) if b > 0 else 0
+        else:
+            max_vlen = min(kv_cap, int(vlen_t.max().item())) if b > 0 else 0
+
+    if max_vlen <= 0:
+        u = torch.zeros((b, tq, hq, d), device=q.device, dtype=torch.float32)
+        m = torch.full((b, tq, hq), _NEG_LARGE, device=q.device, dtype=torch.float32)
+        z = torch.zeros((b, tq, hq), device=q.device, dtype=torch.float32)
+        if return_lse_partials and not include_sink:
+            return u, m, z
+        out = merge_lse_partials_with_sink([u], [m], [z], sinks=sinks if include_sink else None).to(q.dtype)
+        return (out, m, z) if return_lse_partials else out
+
+    eligible = (
+        q.is_cuda
+        and q.dtype == torch.bfloat16
+        and k_cache.dtype == torch.bfloat16
+        and v_cache.dtype == torch.bfloat16
+        and d in (64, 128)
+        and k_cache.is_contiguous()
+        and v_cache.is_contiguous()
+    )
+    if eligible:
+        bn = 64
+        max_tiles = max(1, (max_vlen + bn - 1) // bn)
+        if int(num_splits) > 0:
+            splits = max(1, min(int(num_splits), max_tiles))
+        else:
+            sm_count = _cached_sm_count(q.device)
+            target_progs = 2 * sm_count
+            splits = max(1, min((target_progs + max(1, b * hk) - 1) // max(1, b * hk), max_tiles))
+        # Ensure splits * bn covers valid_len without empty split CTAs on short contexts
+        g = hq // hk
+        m_rows, thr = _decode_row_tile(tq * g)
+        r_ext = int(rel_bias.shape[-1])
+        has_kpos = int(key_positions is not None)
+        has_win = int(int(window) > 0)
+        if has_kpos:
+            kpos_t = (
+                key_positions
+                if (
+                    key_positions.device == q.device
+                    and key_positions.dtype == torch.int32
+                    and key_positions.is_contiguous()
+                )
+                else key_positions.to(device=q.device, dtype=torch.int32).contiguous()
+            )
+        else:
+            kpos_t = _dummy_tensor(q.device, torch.int32, (1, 1))
+        rel_bias_t = (
+            rel_bias
+            if (rel_bias.dtype == torch.bfloat16 and rel_bias.is_contiguous())
+            else rel_bias.to(torch.bfloat16).contiguous()
+        )
+        pos_t = (
+            positions
+            if (positions.device == q.device and positions.dtype == torch.int32 and positions.is_contiguous())
+            else positions.to(device=q.device, dtype=torch.int32).contiguous()
+        )
+        out_unnorm = torch.empty((splits, b, tq, hq, d), device=q.device, dtype=torch.float32)
+        max_log2 = torch.empty((splits, b, tq, hq), device=q.device, dtype=torch.float32)
+        sum_exp2 = torch.empty((splits, b, tq, hq), device=q.device, dtype=torch.float32)
+        kern = _tl_ink2_decode_split_k(
+            hq, hk, d, r_ext, tq, m_rows, has_kpos, has_win, int(window), float(scale), BN=bn, threads=thr, stages=1
+        )
+        kern(
+            q.contiguous(),
+            k_cache,
+            v_cache,
+            rel_bias_t,
+            pos_t,
+            vlen_t,
+            kpos_t,
+            out_unnorm,
+            max_log2,
+            sum_exp2,
+        )
+        if splits == 1:
+            u_comb = out_unnorm.squeeze(0)
+            z_comb = sum_exp2.squeeze(0)
+            has_any = z_comb > 0.0
+            g_max = max_log2.squeeze(0).masked_fill(~has_any, _NEG_LARGE)
+        else:
+            has_val = sum_exp2 > 0.0
+            m_eff = torch.where(has_val, max_log2, torch.full_like(max_log2, _NEG_LARGE))
+            g_max = m_eff.amax(dim=0)
+            w = torch.where(has_val, torch.exp2(m_eff - g_max.unsqueeze(0)), torch.zeros_like(sum_exp2))
+            u_comb = (out_unnorm * w.unsqueeze(-1)).sum(dim=0)
+            z_comb = (sum_exp2 * w).sum(dim=0)
+            has_any = z_comb > 0.0
+            g_max = torch.where(has_any, g_max, torch.full_like(g_max, _NEG_LARGE))
+        if return_lse_partials and not include_sink:
+            return u_comb, g_max, z_comb
+        if include_sink and sinks is not None:
+            sink_log2 = sinks.float() * _LOG2E
+            g_tot = torch.maximum(g_max, sink_log2)
+            w_u = torch.where(has_any, torch.exp2(g_max - g_tot), torch.zeros_like(g_max))
+            den = z_comb * w_u + torch.exp2(sink_log2 - g_tot)
+            out = ((u_comb * w_u.unsqueeze(-1)) / den.clamp_min(1e-30).unsqueeze(-1)).to(q.dtype)
+        else:
+            out = (u_comb / z_comb.clamp_min(1e-30).unsqueeze(-1)).to(q.dtype)
+        if return_lse_partials:
+            return out, g_max, z_comb
+        return out
+
+    u_ref, m_ref, z_ref = _ink2_decode_ref(
+        q, k_cache, v_cache, rel_bias, positions,
+        key_positions=key_positions, valid_len=vlen_t, window=int(window), scale=float(scale),
+    )
+    if return_lse_partials and not include_sink:
+        return u_ref, m_ref, z_ref
+    out = merge_lse_partials_with_sink([u_ref], [m_ref], [z_ref], sinks=sinks if include_sink else None).to(q.dtype)
+    return (out, m_ref, z_ref) if return_lse_partials else out
+
+
+def _sparse_chunk_fwd(
+    q_ch: torch.Tensor,
+    k_rep: torch.Tensor,
+    v_rep: torch.Tensor,
+    sinks_ch: torch.Tensor,
+    qr_ch: torch.Tensor,
+    rproj: torch.Tensor,
+    q0: int,
+    q1: int,
+    prefix_size: int,
+    window_size: int,
+    topk: int,
+    scale: float,
+    doc_start_q: torch.Tensor | None,
+    doc_q: torch.Tensor | None,
+    doc_k: torch.Tensor | None,
+) -> torch.Tensor:
+    b, qlen, hq, d = q_ch.shape
+    r_ext = int(rproj.shape[-1])
+    k_prefix = k_rep[:, :, :q1, :].float()
+    v_prefix = v_rep[:, :, :q1, :].float()
+    s_all = torch.matmul(q_ch.transpose(1, 2).float(), k_prefix.transpose(2, 3)) * float(scale)
+    qi = torch.arange(q0, q1, device=q_ch.device, dtype=torch.int32)[None, None, :, None]
+    kj = torch.arange(q1, device=q_ch.device, dtype=torch.int32)[None, None, None, :]
+    dist = qi - kj
+    if doc_q is not None and doc_k is not None and doc_start_q is not None:
+        same_doc = (doc_q.unsqueeze(-1) == doc_k.unsqueeze(-2))[:, None, :, :]
+        loc_k = kj - doc_start_q[:, None, :, None]
+    else:
+        same_doc = True
+        loc_k = kj
+    with torch.no_grad():
+        causal_same = (dist >= 0) & same_doc
+        win_mask = causal_same & (dist < int(window_size))
+        pref_mask = causal_same & (loc_k < int(prefix_size)) if int(prefix_size) > 0 else torch.zeros_like(win_mask)
+        dense_mask = win_mask | pref_mask
+        mid_mask = causal_same & (~dense_mask)
+        k_eff = min(max(0, int(topk)), q1)
+        if k_eff > 0 and mid_mask.any():
+            mid_scores = s_all.detach().masked_fill(~mid_mask, -1e9)
+            top_idx = torch.topk(mid_scores, k=k_eff, dim=-1).indices
+            top_vals = mid_scores.gather(-1, top_idx)
+            sel_mid = torch.zeros_like(mid_scores, dtype=torch.bool)
+            sel_mid.scatter_(-1, top_idx, top_vals > -1e8)
+            keep_mask = dense_mask | sel_mid
+        else:
+            keep_mask = dense_mask
+    if r_ext > 0:
+        rel_bias = (qr_ch.float() @ rproj.float()).transpose(1, 2)  # [B, HQ, qlen, R_EXT]
+        rel_vals = rel_bias.gather(-1, dist.clamp(0, r_ext - 1).expand(b, hq, qlen, q1))
+        rel_vals = torch.where((dist >= 0) & (dist < r_ext), rel_vals, torch.zeros_like(rel_vals))
+        s_total = s_all + rel_vals
+    else:
+        s_total = s_all
+    s_masked = s_total.masked_fill(~keep_mask, _NEG_LARGE)
+    comb = torch.cat([s_masked, sinks_ch.float().transpose(1, 2).unsqueeze(-1)], dim=-1)
+    probs = F.softmax(comb, dim=-1)[..., :-1]
+    return torch.matmul(probs, v_prefix).transpose(1, 2).to(q_ch.dtype)
+
+
+def inkling2_sparse_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    sinks: torch.Tensor,
+    *,
+    prefix_size: int,
+    window_size: int,
+    topk: int,
+    scale: float,
+    qr: torch.Tensor,
+    rproj: torch.Tensor,
+    doc_id: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Sequence-parallel sparse Inkling-2 attention: dense prefix+window + exact top-k middle + sink."""
+    b, s, hq, d = q.shape
+    hk = k.shape[2]
+    g = hq // hk
+    if doc_id is None and s <= int(prefix_size) + int(window_size):
+        return inkling2_attention(
+            q, k, v, sinks, 0, float(scale), qr=qr, rproj=rproj, doc_id=None
+        )
+    if doc_id is not None:
+        is_new = torch.ones_like(doc_id, dtype=torch.bool)
+        is_new[:, 1:] = doc_id[:, 1:] != doc_id[:, :-1]
+        doc_start = torch.where(is_new, torch.arange(s, device=q.device, dtype=torch.int32)[None], 0).cummax(dim=1).values
+        # Fast exact dense path when max distance inside any document <= prefix + window
+        max_doc_pos = (torch.arange(s, device=q.device, dtype=torch.int32)[None] - doc_start).max()
+        if int(max_doc_pos.item()) < int(prefix_size) + int(window_size):
+            return inkling2_attention(
+                q, k, v, sinks, 0, float(scale), qr=qr, rproj=rproj, doc_id=doc_id
+            )
+    else:
+        doc_start = None
+    k_rep = k.repeat_interleave(g, dim=2).transpose(1, 2)
+    v_rep = v.repeat_interleave(g, dim=2).transpose(1, 2)
+    chunk = 64 if s > 1024 else 128
+    outs: list[torch.Tensor] = []
+    use_ckpt = torch.is_grad_enabled() and any(t.requires_grad for t in (q, k, v, sinks, qr, rproj))
+    for q0 in range(0, s, chunk):
+        q1 = min(s, q0 + chunk)
+        q_ch = q[:, q0:q1]
+        s_ch = sinks[:, q0:q1]
+        qr_ch = qr[:, q0:q1]
+        ds_q = doc_start[:, q0:q1] if doc_start is not None else None
+        dq = doc_id[:, q0:q1] if doc_id is not None else None
+        dk = doc_id[:, :q1] if doc_id is not None else None
+        if use_ckpt:
+            def _fn(qc, kr, vr, sc, qrc, rp, _ds=ds_q, _dq=dq, _dk=dk, _q0=q0, _q1=q1):
+                return _sparse_chunk_fwd(
+                    qc, kr, vr, sc, qrc, rp, _q0, _q1,
+                    int(prefix_size), int(window_size), int(topk), float(scale), _ds, _dq, _dk,
+                )
+            outs.append(
+                torch.utils.checkpoint.checkpoint(_fn, q_ch, k_rep, v_rep, s_ch, qr_ch, rproj, use_reentrant=False)
+            )
+        else:
+            outs.append(
+                _sparse_chunk_fwd(
+                    q_ch, k_rep, v_rep, s_ch, qr_ch, rproj, q0, q1,
+                    int(prefix_size), int(window_size), int(topk), float(scale), ds_q, dq, dk,
+                )
+            )
+    return torch.cat(outs, dim=1)
 
 
 # --- torch.compile custom op registration for joint / simplicial / fast GQA ---
@@ -3052,6 +3654,9 @@ __all__ = [
     "compiled_tilelang_attention",
     "gqa_attention",
     "inkling2_attention",
+    "inkling2_decode_attention",
+    "inkling2_sparse_attention",
+    "merge_lse_partials_with_sink",
     "normal_attention_forward",
     "qualify_attention",
     "reference_normal",

@@ -371,13 +371,17 @@ class ManifestStreamWindows:
             cursor += n
         return out
 
-    def batch(self, indices, device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def _batch(
+        self, indices, device, *, wrap: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int]:
         idx_list = list(indices)
         seq = self.sequence
         w_arr = np.full((len(idx_list), seq + 1), self.EOT, dtype=np.uint16)
         cnts = np.zeros((len(idx_list),), dtype=np.int32)
         for i, idx in enumerate(idx_list):
-            row = int(idx) % self.num_windows
+            row = int(idx) % self.num_windows if wrap else int(idx)
+            if not 0 <= row < self.num_windows:
+                continue
             src = (
                 int(self.row_permutation[row])
                 if (self.row_permutation is not None and row < len(self.row_permutation))
@@ -393,12 +397,39 @@ class ManifestStreamWindows:
         y = w_gpu[:, 1:].contiguous()
         pos_valid = torch.arange(seq, device=device)[None, :] < cnts_gpu[:, None]
         mask = ((y != self.EOT) & pos_valid).float()
-        return x, y, mask
+        return x, y, mask, pos_valid, int(cnts.sum())
+
+    def batch(self, indices, device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return self._batch(indices, device, wrap=True)[:3]
+
+    def packed_batch(
+        self, indices, device,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict[str, torch.Tensor | None]]:
+        """Read one finite batch with TrainNova's EOT-start document packing."""
+        x, y, mask, valid, count = self._batch(indices, device, wrap=False)
+        input_validity = None
+        if count != x.numel():
+            # The lookahead is the last real label, and never a padded input.
+            x = x.masked_fill(~valid, self.EOT)
+            input_validity = valid
+        positions = torch.arange(self.sequence, device=device).expand_as(x)
+        starts = (x == self.EOT) & valid & (positions != 0)
+        if input_validity is not None:
+            starts |= ~valid & torch.nn.functional.pad(valid[:, :-1], (1, 0))
+        document_ids = starts.cumsum(dim=1, dtype=torch.int32)
+        segment_start = torch.where(starts, positions, 0).cummax(dim=1).values
+        position_ids = positions - segment_start
+        return x, y, mask, {
+            "doc_id": document_ids,
+            "position_ids": position_ids,
+            "input_validity": input_validity,
+        }
 
     def receipt(self) -> dict[str, object]:
         return dict(
             format="mcore-fineweb-gpt2-stream-v1",
             dataset=self.manifest.get("dataset"),
+            tokenizer_fingerprint=self.manifest.get("tokenizer_fingerprint"),
             manifest=str(self.manifest_path),
             manifest_sha256=self.manifest_sha256,
             split=self.split,
@@ -421,8 +452,22 @@ def open_windows(
     max_rows: int = 0,
     val_split: str = "tune",
 ):
-    """Open `ManifestStreamWindows`, `BinShardWindows`, or `ParquetWindows` based on path contents."""
+    """Open `MegatronMixWindows`, `ManifestStreamWindows`, `BinShardWindows`, or `ParquetWindows`."""
+    if str(root) == "qwen38-383b":
+        from archlab.data.megatron_mix import MegatronMixWindows
+
+        return MegatronMixWindows(str(root), split, sequence, seed=seed, max_rows=max_rows)
     p = Path(root)
+    if p.is_dir() and (p / "megatron-mix.json").is_file():
+        from archlab.data.megatron_mix import MegatronMixWindows
+
+        return MegatronMixWindows(p, split, sequence, seed=seed, max_rows=max_rows)
+    if p.is_file() and p.suffix == ".json":
+        head = json.loads(p.read_text(encoding="utf-8"))
+        if head.get("format") == "megatron-mix-v1":
+            from archlab.data.megatron_mix import MegatronMixWindows
+
+            return MegatronMixWindows(p, split, sequence, seed=seed, max_rows=max_rows)
     if (p.is_file() and p.suffix == ".json") or (p.is_dir() and any(p.glob("manifest-*.json"))):
         return ManifestStreamWindows(root, split, sequence, seed=seed, max_rows=max_rows, val_split=val_split)
     shards_dir = p / "shards" if (p / "shards").is_dir() else p

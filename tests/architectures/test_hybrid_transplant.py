@@ -131,6 +131,15 @@ def test_equal_flop_staging_and_lr_schedules():
     assert const_lrs[-1] == pytest.approx(1e-4, rel=1e-6)
 
 
+def test_explicit_cosine_uses_the_completed_update_count():
+    peak = 3e-4
+    schedule = {"min_lr_ratio": 0.1, "warmup_steps": 39}
+    assert compute_lr(0, 1908, peak, "cosine", **schedule) == 0
+    assert compute_lr(1, 1908, peak, "cosine", **schedule) == pytest.approx(peak / 39)
+    assert compute_lr(39, 1908, peak, "cosine", **schedule) == peak
+    assert compute_lr(1908, 1908, peak, "cosine", **schedule) == pytest.approx(3e-5)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for TileLang kernels")
 def test_virtual_simplicial_unit_rms_tiny_grad():
     torch.manual_seed(7)
