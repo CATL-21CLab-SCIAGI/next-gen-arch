@@ -1,0 +1,55 @@
+# Portable experiment contract for Direction 2: Hybrid Triadic-GDN + Simplicial-W2 Transplantation
+experiment: hybrid-transplant-20261112
+parent_model:
+  repo: paradigma-inc/limite-1b-base
+  revision: cc612bafcd4acd8445936201694c8c41aea8e479
+dataset:
+  name: rl142-verified-solutions-v1
+  context_policy: document-contained-windows-overlap-masked-tail
+
+defaults:
+  topology: hybrid-24-interleaved
+  stage_mode: s1_s2
+  lr_schedule: warmup_cooldown
+  nominal_tokens: 200278016
+  sequence: 512
+  microbatch: 128
+  accumulation: 1
+  lr: 5.0e-5
+  mixer_lr_mult: 6.0
+  s1_lr: 1.5e-3
+  s1_native_lr_mult: 0.2
+  s1_flop_fraction: 0.15
+  s3_flop_fraction: 0.10
+  s3_on_policy_weight: 0.5
+  s3_rollout_prefix: 256
+  s3_rollout_refresh_steps: 4
+  weight_decay: 0.0
+  alpha: 0.5
+  temperature: 1.0
+  short_window: 2
+  feature_dim: 16
+  use_short_conv: true
+  simplicial_kernel: key_owned
+  compile: true
+  compile_backend: inductor
+  compile_head: true
+  head_chunk: 8192
+  warmup_measure_steps: 2
+  target_mfu: 0.30
+  eval_horizons: [512, 2048, 4096]
+  eval_rollout_cases: 128
+  eval_rollout_prefix: 1536
+  eval_rollout_new_tokens: 192
+  eval_rollout_batch: 16
+  save_checkpoint: true
+
+matrix_axes:
+  topologies:
+    baselines: [normal, simplicial-w2, triadic-e16]
+    iso_24_24_order: [hybrid-24-full-then-lin, hybrid-24-lin-then-full, hybrid-24-interleaved]
+    ratios: [hybrid-36-p31, hybrid-12-p13]
+  staging_equal_compute: [s2, s1_s2, s1_s2_s3]
+  lr_schedules: [cosine, warmup_cooldown]
+  paired_seeds: [42, 43]
+  flagship_nominal_tokens: 1000341504

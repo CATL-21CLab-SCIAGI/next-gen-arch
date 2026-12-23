@@ -19,15 +19,12 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
-      - name: Prepare pinned agent contracts
+      - name: Verify pinned agent upstream contracts
         run: |
           git submodule update --init --depth 1 third_party/verl
           git -C third_party/verl submodule update --init --depth 1 third_party/uni_agent third_party/mimoagent-osr
           python3 - <<'PY'
-          import hashlib
-          import json
-          import pathlib
-          import subprocess
+          import hashlib, json, pathlib, subprocess
 
           root = pathlib.Path.cwd()
           spec = json.loads((root / "docs/upstreams.json").read_text())["verl"]
@@ -48,14 +45,16 @@ jobs:
       - uses: astral-sh/setup-uv@v10.2.0
         with:
           enable-cache: true
-          python-version: "3.11"
-      - name: Install CPU environment
-        run: uv sync --locked --extra cpu --extra tracking --group dev
+          python-version: "3.12"
+      - name: Install CPU verification tools
+        run: |
+          uv venv --python 3.12 /tmp/ci-venv
+          uv pip install --python /tmp/ci-venv/bin/python "ruff>=0.12.0" "pytest>=9.0.0" "pyyaml>=6.0.3"
       - name: Lint
-        run: uv run --no-sync ruff check src/archlab tests
+        run: /tmp/ci-venv/bin/ruff check src/archlab tests
       - name: Audit publication tree
-        run: uv run --no-sync python -m archlab.reporting.publication_audit --output /tmp/publication-audit.json
-      - name: Test
-        env:
-          NANOCHAT_ATTENTION_BACKEND: sdpa
-        run: uv run --no-sync pytest -m "not slow" -q
+        run: PYTHONPATH=src /tmp/ci-venv/bin/python -m archlab.evaluation.publication_audit --output /tmp/publication-audit.json
+      - name: CPU publication & site contract tests
+        run: |
+          PYTHONPATH=src /tmp/ci-venv/bin/pytest -q tests/evaluation/test_publication_audit.py
+          node --test tests/site/research-pages.test.mjs

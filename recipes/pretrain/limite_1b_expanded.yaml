@@ -1,0 +1,43 @@
+# Portable experiment contract: Limite-1B Continual Attention Conversions (Pure TileLang + aot_eager)
+experiment: limite-1b-expanded
+backend:
+  compute: tilelang-0.1.15
+  compile: true
+  compile_backend: aot_eager
+parent_model:
+  path: ${ARCHLAB_LIMITE_BASE_MODEL}
+dataset:
+  path: ${ARCHLAB_RL142_DATA}
+  sequence: 2048
+model:
+  arch: limite
+  variant: gdn
+  supported_variants: [normal, simplicial, triadic, gqa-kv1, mha-kv10, mla-kv-r64, mla-kv-r128, mla-kv-r256, gdn, kda, dsa, csa, hca, swa]
+  short_window: 4
+  simplicial_kernel: key_owned
+  compression_ratio: 4
+  sparse_topk: 32
+  local_window: 64
+  precision: bf16
+  compensation_parameters: 0
+  ffn_compensation_parameters: 0
+training:
+  world_size: 8
+  microbatch: 32
+  accumulation: 4
+  steps: 20
+  optimizer: adamw
+  lr: 3.0e-4
+  schedule: wsd
+  min_lr_ratio: 0.05
+  weight_decay: 0.1
+  grad_clip: 1.0
+  head_chunk: 16384
+  eval_every: 10
+  eval_batches: 4
+  warmup_measure_steps: 2
+  target_mfu: 0.30
+  seed: 42
+outputs:
+  output_dir: ${ARCHLAB_OUTPUT_DIR}
+  checkpoint_dir: ${ARCHLAB_CHECKPOINT_DIR}

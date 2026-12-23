@@ -14,16 +14,11 @@
 
 Research-policy speedrun and Megatron comparison runs reject dirty source. Other entries enforce their documented source and runtime contracts.
 
-## Manifest commands
+## Manifest API
 
-```bash
-PYTHONPATH=src python -m archlab.cli data-manifest create \
-  --root /path/to/data --dataset owner/dataset --revision IMMUTABLE_REVISION \
-  --pattern '*.bin' --output /path/to/data.manifest.json
-
-PYTHONPATH=src python -m archlab.cli data-manifest verify \
-  --root /path/to/data --manifest /path/to/data.manifest.json --mode full
-```
+Data preparation modules write SHA256 receipts with `archlab.artifacts`; verify
+them before launch. The scratch-pretraining manifest helpers (`archlab.provenance`)
+and the `data-manifest` CLI were retired on 2026-11-02 with their only callers.
 
 `full` rehashes content. `metadata` validates inventory and sizes against a trusted prior transfer ledger; record which was used.
 

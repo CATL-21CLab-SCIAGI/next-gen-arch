@@ -16,11 +16,17 @@
 ### Evidence
 
 - [Results](Results.md)
+- [Training MFU vs Nanoarch](../NANOARCH_TRAINING_MFU.md)
+- [Inkling-2-Mini RLVR Recipes](../../recipes/rl/README.md)
+- [Lean 4.36.0 Reward Contract](../reference/lean-reward.md)
+
+### Historical
+
+- [Limite SFT comparison](Limite-SFT-Comparison.md)
+- [Limite RL health and performance](Limite-RL-Health-and-Performance.md)
 - [Qwen Experiments](Qwen-Experiments.md)
 - [DeepSeek Experiments](DeepSeek-Experiments.md)
 - [Math RL](Math-RL.md)
-- [Limite SFT comparison](Limite-SFT-Comparison.md)
-- [Limite RL health and performance](Limite-RL-Health-and-Performance.md)
 
 ### Contribute
 

@@ -1,0 +1,40 @@
+# Portable experiment contract: Inkling-2-Mini 26B EP8 NVFP4+MXFP8 Continual Pretrain
+experiment: inkling2-mini-26b-ep8-nvfp4
+backend:
+  compute: tilelang-0.1.15
+  compile_backend: aot_eager
+init_checkpoint: ${ARCHLAB_INKLING2_MINI_CKPT}
+dataset:
+  manifest: ${ARCHLAB_DOLMA3_MANIFEST}
+  val_split: final
+  eot_token_id: 50256
+  sequence: 2048
+model:
+  arch: inkling2
+  preset: inkling-2-mini
+  variant: normal
+  precision: nvfp4-4bit
+  quantize_trunk: moe_only
+  ep: true
+  comm_quant: false
+  gradient_checkpointing: false
+  compensation_parameters: 0
+training:
+  world_size: 8
+  microbatch: 4
+  accumulation: 4
+  steps: 20
+  optimizer: adamw
+  lr: 5.0e-5
+  schedule: cosine
+  min_lr_ratio: 0.05
+  weight_decay: 0.0
+  grad_clip: 1.0
+  head_chunk: 16384
+  eval_every: 10
+  eval_batches: 1
+  warmup_measure_steps: 2
+  seed: 42
+outputs:
+  output_dir: ${ARCHLAB_OUTPUT_DIR}
+  checkpoint_dir: ${ARCHLAB_CHECKPOINT_DIR}

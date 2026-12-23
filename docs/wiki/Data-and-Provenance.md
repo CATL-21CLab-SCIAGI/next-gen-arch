@@ -13,6 +13,165 @@
 
 Metadata verification checks inventory and sizes against a trusted prior ledger. Full verification rehashes content. Record the chosen mode.
 
+## Inkling Mini visual-action RL
+
+The `inkling-mini-visual-actions-v1` directory under the configured OSS dataset root contains
+`train.parquet`, `validation.parquet` and `manifest.json`. Each example has one PNG, a user
+prompt, private verifier state and source and group IDs. The immutable manifest has SHA256
+`96e9128a617a83407adcf24b84efd64ed4cc5c4ee37279209ad4864c7c4c102e`.
+
+| Task | Train | Validation | Success criterion |
+| --- | ---: | ---: | --- |
+| Visual navigation | 2,534 | 369 | A legal shortest route from the green circle to the orange square |
+| Workplace actions | 255 | 44 | Correct mock function and every argument, using the pictured staff directory |
+
+The navigation curator takes reachable maze and shortest-path layouts from NVIDIA's
+Nemotron-RL-ReasoningGym-v1 train split. It checks the source shortest distance, keeps
+the original endpoints and samples additional start–goal pairs at varying distances.
+Rotations and reflections of each wall layout belong to one split. Legal routes that
+reach the goal with extra moves score 0.75. Incomplete legal routes earn up to 0.25
+times the fraction of the original distance closed. Invalid moves and moves after the
+goal score zero.
+
+The workplace curator selects email creation, project-task creation and CRM lead creation
+from NVIDIA's Nemotron-RL-agent-workplace_assistant. It supplies a per-request synthetic
+directory with distractors and substitutes the pictured mailbox into the reference
+arguments. Three training renderings per request vary the mailboxes. The official
+validation split reserves its prompts and actions first. A correct function with the
+exact argument keys earns partial credit for matching values. All calls are scored
+offline. Both tasks score explicit length truncation as zero.
+
+Both sources use CC BY 4.0. The manifest credits the publisher, links the sources and
+records revisions, input/output hashes, modifications, split sizes and seed 639. The
+curator checks exact prompt, PNG and function-name overlap against Nanoarch's frozen
+88-item selection and 144-item confirmation panels. All 3,202 references passed the
+verifier. The native Inkling processor in Transformers 5.25.1 encoded every published
+row with matching image slots and pixels. Navigation prompts used 90–138 tokens and
+workplace prompts used 225–251 at reasoning effort `none`. Held-out rollout success
+measures model performance.
+
+The training-only `archlab.data.inkling_decisions.decision_view` reads these rows in
+memory and returns a public prompt with the original PNG, four action labels and a
+separate binary reward for each label. On navigation boards, U, D, L and R commit
+one move. Every legal first move that reduces shortest-path distance earns 1. On
+workplace requests, A through D select a person from the pictured directory in
+top-to-bottom order. The verifier renders the reference mailbox in the v1 font and
+requires exactly one pixel-identical mailbox crop. The policy sees the original
+request, directory and row-selection instructions. Training uses the train split.
+Selection and confirmation measure full routes and complete workplace calls with
+the original prompts and verifier.
+
+Rebuild into a fresh node-local directory using Python 3.12, Pillow 12.2.0 and PyArrow
+25.0.0. Set `POOL_HTML` to the SCIAGI catalog HTML and `NANOARCH_PANELS` to the
+`evaluation` directory in Nanoarch's `retention-retries-20261205` results. The catalog
+updated with this dataset reproduces both Parquet hashes. The manifest records the
+hash of the catalog HTML used on each build.
+
+```bash
+PYTHONPATH=src python -m archlab.data.inkling_visual_actions \
+  --catalog "$POOL_HTML" --nanoarch-evaluation "$NANOARCH_PANELS" \
+  --scratch-output "$NODE_LOCAL_SCRATCH/inkling-mini-visual-actions-v1"
+```
+
+## Inkling Mini visual and formal actions v2
+
+The private data-pool catalog lists `inkling-mini-visual-formal-actions-v2` as
+record `462b73c228ed`. Its immutable manifest SHA-256 is
+`7a79f744f310b281df2533cc65f764de8f14cdea070bd7cc2ab98bc8c433e33e`.
+
+The long-route supplement `inkling-mini-navigation-long-routes-v1` is catalog
+record `b709bde70b21` with manifest SHA-256
+`fd97bf8ad59b1f17743d2b0eb1d4f3304428005eeeb49f36a8c1b8183cfbd2ef`.
+Its three Parquet splits contain 263 training, 24 pilot and 36 final-test
+boards. All have shortest paths of four to eight moves. Wall layouts are
+disjoint across the three splits and from the published parent pool, including
+rotations and reflections. The two 256-board training plans add 249 references
+to existing parent training rows. Every public prompt asks for directions.
+Each generated row passed the original simulator's full-route and invalid
+termination checks. Two independent builds produced identical files.
+[Builder](../../src/archlab/data/inkling_navigation_supplement.py) ·
+publication and split counts (`results/inkling-mini-navigation-masked-grpo-20261208/dataset-publication.json`) ·
+private catalog verification (`results/inkling-mini-navigation-masked-grpo-20261208/catalog-http-receipt.json`)
+
+The native-route GRPO curriculum `inkling-mini-native-route-grpo-curriculum-v1`
+is catalog record `6b83b006a75c`, with manifest SHA-256
+`c9368cde2ef8e492268237d22b1e74b588b9034a4114880ca244eccba3c7c4de`.
+The frozen single-response head scored 384 training layouts. Its probability
+of generating a complete shortest route determined the two pilot schedules.
+`train.parquet` contains 32 pilot layouts and `continuation.parquet` contains
+188 layouts reserved for the conditional extension. Validation and test each
+contain 36 separate layouts, balanced across distances of two to four moves.
+All 292 layouts are distinct under rotation and reflection and exclude 1,699
+previously reserved layouts. The training plan also references workplace and
+formal retention tasks. The native sampler supplies the termination reason to
+`shortest_route_reward`. A complete shortest route earns one, and a truncated
+answer earns zero. Prefix progress is recorded separately for diagnosis.
+[Builder and reward](../../src/archlab/data/inkling_route_curriculum.py) ·
+[Training contract](../../recipes/rl/inkling_navigation_open_curriculum.json) ·
+verified catalog entry (`results/inkling-mini-navigation-open-curriculum-20261208/catalog-http-receipt.json`)
+
+The private catalog lists `inkling-mini-workplace-email-diagnostics-v1` as
+record `e6e2208a6477`. It contains 24 training groups with a natural email
+request, a synthetic four-contact directory image and a complete tool-action
+verifier. Eight requests give straightforward instructions, eight put the
+message first and eight include a distractor. The split commitments cover
+42 reserved situations. The source draft-review study observed the same
+binary task outcome for submission and neutral review on all 72 episodes.
+The manifest SHA-256 is
+`053a51af4d82b3d86983548ca116f40fe09fc5bea764f1fcdfba916bd0de6ec4`.
+private catalog verification (`results/inkling-mini-workplace-email-diagnostics-20261209/catalog-http-receipt.json`) ·
+split audit and verifier checks (`results/inkling-mini-workplace-email-diagnostics-20261209/source-audit.json`)
+
+The visual and formal v2 release retains all v1 rows, including a byte-identical copy of the v1
+validation split. New visual navigation boards and workplace directory states
+are disjoint from both v1 splits. The 768 training menus contain four
+equal-length routes each. The four-choice training projection executes the
+selected route. Fresh navigation evaluation requires the model to generate
+a complete route from the image. Release and overlap receipts: `results/inkling-mini-math-tools-20261208/pool-integrity.json`.
+
+| Split | Navigation | Workplace | Formal | Total |
+| --- | ---: | ---: | ---: | ---: |
+| Train | 4,070 | 2,271 | 33 | 6,374 |
+| Validation | 549 | 184 | 19 | 752 |
+
+The formal track covers selecting an encoded statement, selecting premises,
+repairing proofs, producing counterexample witnesses and sequencing tactics.
+Four training families cover Abel, Euclid, Galois and Laisant. Three held-out
+families cover Four Color, Wilson and Auric. Each row identifies its upstream
+commit, source file, license, declaration, and mathematical specialization.
+The release includes the licensed source passages in their original Lean files
+and the licenses. The historical works are attributed separately.
+[Seed manifest](../../recipes/rl/inkling_formal_sources.json)
+
+Every formal reference closes a Lean 4.36.0 goal. All four decision choices were
+checked for each of the 52 tasks. Nine trajectory references include native
+intermediate goal states. The longest two have nine and twelve actions. Each
+formalization has an independent target proof and uses definitional equality
+to score the selected statement. Source fidelity is a separate review of the
+encoded assumptions, conclusion and scope. The Four Color compactness exercise
+takes the finite theorem as a hypothesis and records the source generalization's
+dependency on a private megatheorem axiom. The Abel composition source uses
+standard axioms. The scope of each reported upstream axiom list is recorded
+separately from the dependencies the kernel found in the submitted proof.
+[Kernel reward contract](../reference/lean-reward.md)
+
+For a rebuild, resolve `DATASET_ROOT` from the storage layout and use the
+Nanoarch retention panels described above. Set `LEAN` to the verified 4.36.0
+binary and `SCRATCH` to node-local storage. The two output directories must be
+new. The released source cache contains all the pinned source and license files.
+
+```bash
+PYTHONPATH=src python -m archlab.data.inkling_visual_expansion \
+  --prior-pool "$DATASET_ROOT/inkling-mini-visual-actions-v1" \
+  --nanoarch-panels "$NANOARCH_PANELS" --scratch-output "$SCRATCH/visual-v2"
+
+PYTHONPATH=src python -m archlab.data.inkling_visual_formal_pool \
+  --parent "$DATASET_ROOT/inkling-mini-visual-actions-v1" --visual "$SCRATCH/visual-v2" \
+  --source-cache "$DATASET_ROOT/inkling-mini-visual-formal-actions-v2/source-cache" \
+  --sources recipes/rl/inkling_formal_sources.json --lean "$LEAN" \
+  --output "$SCRATCH/inkling-mini-visual-formal-actions-v2"
+```
+
 ## Preprocessing rules
 
 Use the model's native encoding. For DeepSeek V4.1, the official Python encoder defines message and supervision boundaries.

@@ -17,7 +17,7 @@ import unicodedata
 from pathlib import Path
 
 from archlab.artifacts import atomic_write_json, sha256_file
-from archlab.preprocessing.nemotron_math import problem_key
+from archlab.data.reuse import problem_key
 
 
 def normalized_text(text: str) -> str:

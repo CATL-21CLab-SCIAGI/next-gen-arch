@@ -1,0 +1,23 @@
+name: inkling-mini-math-tools-decision-screen-v1
+baseline_dataset: inkling-mini-visual-actions-v1
+baseline_manifest_sha256: 96e9128a617a83407adcf24b84efd64ed4cc5c4ee37279209ad4864c7c4c102e
+initial_checkpoint: inkling-mini-visual-actions-20261206-r2/checkpoint-512
+checkpoint_marker_sha256: 7ebef67153faa3ea8503966e6ab41625fa82a7fde7191124aa0e47b7ea6f4b41
+initial_adapter_sha256: c5feeed218f4b683a0f27e727e72107ec7657c6168a48235c58a99c36d04a30d
+seeds: [851, 852]
+updates: 96
+draws_per_group: 8
+epsilon: 0.20
+learning_rate: 0.0001
+max_grad_norm: 1.0
+max_prompt_tokens: 4096
+max_eval_tokens: 512
+panel_seed: 853
+eval_per_stratum: 12
+bootstrap_seed: 854
+bootstrap_draws: 10000
+baseline_cycle: [v1_navigation, v1_workplace, v1_navigation, v1_workplace, v1_navigation, v1_workplace]
+expanded_cycle: [v1_navigation, v1_workplace, v2_navigation, v2_workplace, formal, formal]
+training_protocol: One verified native four-choice decision per sampled action. Eight draws from the 80/20 policy-uniform mixture form one on-policy GRPO group per AdamW update. Both arms start from identical checkpoint-512 weights and fresh optimizer states.
+evaluation_protocol: Greedy full actions on the same fixed v1 anchors, fresh v2 navigation and workplace cases and held-out formal papers. Truncation and malformed actions receive zero. Each stratum samples distinct groups first, then rotates through them if necessary. Formal papers are the unit of aggregation.
+decision_rule: Require strictly positive fresh macro exact-success gain in each seed, nonregressing success and mean reward for every stratum in each seed, at least two independently improved fresh groups, and positive lower 95% paired group-bootstrap bound on the fresh macro gain. A positive screen merits review before any scaled run.

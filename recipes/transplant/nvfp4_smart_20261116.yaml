@@ -1,0 +1,99 @@
+# Portable experiment contract: TileLang NVFP4 / MXFP8 & Selective Smart-Component Campaign
+experiment: nvfp4-smart-20261116
+parent_model:
+  repo: paradigma-inc/limite-1b-base
+  revision: cc612bafcd4acd8445936201694c8c41aea8e479
+dataset:
+  name: rl142-verified-solutions-v1
+  context_policy: document-contained-windows-overlap-masked-tail
+
+defaults:
+  topology: normal
+  stage_mode: s2
+  lr_schedule: warmup_cooldown
+  nominal_tokens: 300417024
+  sequence: 2048
+  microbatch: 32
+  accumulation: 1
+  seed: 20261116
+  data_seed: 20261116
+  lr: 5.0e-5
+  mixer_lr_mult: 6.0
+  s1_lr: 1.5e-3
+  s1_native_lr_mult: 0.2
+  s1_flop_fraction: 0.15
+  s3_flop_fraction: 0.0
+  weight_decay: 0.0
+  alpha: 0.5
+  temperature: 1.0
+  short_window: 2
+  feature_dim: 16
+  use_short_conv: true
+  simplicial_kernel: key_owned
+  precision: bf16
+  fp4_tail_layers: 8
+  nvfp4_use_sr: true
+  nvfp4_use_4over6: true
+  mlp_activation: swiglu
+  mlp_softcap: 30.0
+  qk_norm_mode: rmsnorm
+  qk_l2_clip_threshold: 8.0
+  block_attn_res: false
+  use_tilelang_fused_ops: true
+  compile: true
+  compile_backend: inductor
+  compile_head: true
+  head_chunk: 8192
+  warmup_measure_steps: 4
+  target_mfu: 0.30
+  eval_horizons: [512, 2048, 4096]
+  eval_rollout_cases: 128
+  eval_rollout_prefix: 1536
+  eval_rollout_new_tokens: 192
+  eval_rollout_batch: 16
+  save_checkpoint: true
+  nas_campaign_root: /mnt/nas/evergreen/arch/results/transplant/nvfp4-smart-20261116
+  oss_checkpoint_root: /mnt/oss/evergreen/arch/checkpoints/nvfp4-smart-20261116
+
+matrix_axes:
+  precisions: [bf16, mxfp8, nvfp4-4bit, nvfp4-4bit-bwd]
+  smart_components:
+    mlp_activation: [swiglu, softcapped_swiglu]
+    qk_norm_mode: [rmsnorm, rmsnorm_clip]
+    block_attn_res: [false, true]
+  topologies: [normal, simplicial-w2, hybrid-12-full-only, hybrid-24-lin-then-full, hybrid-36-p31]
+  token_budgets:
+    wave1: 300417024
+    wave2_flagship: 1000341504
+
+queues:
+  "0":
+    # Wave 1 (300M): Precision ladder + individual smart components + simplicial/h12fo pairs
+    - {run_id: w1_norm_bf16, wave: 1, topology: normal, stage_mode: s2, precision: bf16}
+    - {run_id: w1_norm_mxfp8, wave: 1, topology: normal, stage_mode: s2, precision: mxfp8}
+    - {run_id: w1_norm_nvfp4, wave: 1, topology: normal, stage_mode: s2, precision: nvfp4-4bit}
+    - {run_id: w1_norm_nvfp4_bwd, wave: 1, topology: normal, stage_mode: s2, precision: nvfp4-4bit-bwd}
+    - {run_id: w1_norm_nvfp4_softcap, wave: 1, topology: normal, stage_mode: s2, precision: nvfp4-4bit, mlp_activation: softcapped_swiglu, mlp_softcap: 30.0}
+    - {run_id: w1_norm_nvfp4_qkclip, wave: 1, topology: normal, stage_mode: s2, precision: nvfp4-4bit, qk_norm_mode: rmsnorm_clip, qk_l2_clip_threshold: 8.0}
+    - {run_id: w1_simp_bf16, wave: 1, topology: simplicial-w2, stage_mode: s2, precision: bf16}
+    - {run_id: w1_simp_nvfp4_smart, wave: 1, topology: simplicial-w2, stage_mode: s2, precision: nvfp4-4bit, mlp_activation: softcapped_swiglu, mlp_softcap: 30.0, qk_norm_mode: rmsnorm_clip, qk_l2_clip_threshold: 8.0, block_attn_res: true}
+    - {run_id: w1_h12fo_bf16, wave: 1, topology: hybrid-12-full-only, stage_mode: s1_s2, precision: bf16}
+    - {run_id: w1_h12fo_nvfp4_smart, wave: 1, topology: hybrid-12-full-only, stage_mode: s1_s2, precision: nvfp4-4bit, mlp_activation: softcapped_swiglu, mlp_softcap: 30.0, qk_norm_mode: rmsnorm_clip, qk_l2_clip_threshold: 8.0, block_attn_res: true}
+    # Wave 2 (1B): Flagship matched 1B comparisons
+    - {run_id: w2_norm_1b_bf16, wave: 2, topology: normal, stage_mode: s2, precision: bf16, nominal_tokens: 1000341504}
+    - {run_id: w2_h24ltf_1b_nvfp4_smart, wave: 2, topology: hybrid-24-lin-then-full, stage_mode: s1_s2, precision: nvfp4-4bit, nominal_tokens: 1000341504, mlp_activation: softcapped_swiglu, mlp_softcap: 30.0, qk_norm_mode: rmsnorm_clip, qk_l2_clip_threshold: 8.0, block_attn_res: true}
+  "1":
+    # Wave 1 (300M): Smart-component ablations & hybrid precision comparisons
+    - {run_id: w1_norm_nvfp4_attnres, wave: 1, topology: normal, stage_mode: s2, precision: nvfp4-4bit, block_attn_res: true}
+    - {run_id: w1_norm_bf16_smart, wave: 1, topology: normal, stage_mode: s2, precision: bf16, mlp_activation: softcapped_swiglu, mlp_softcap: 30.0, qk_norm_mode: rmsnorm_clip, qk_l2_clip_threshold: 8.0, block_attn_res: true}
+    - {run_id: w1_norm_nvfp4_smart, wave: 1, topology: normal, stage_mode: s2, precision: nvfp4-4bit, mlp_activation: softcapped_swiglu, mlp_softcap: 30.0, qk_norm_mode: rmsnorm_clip, qk_l2_clip_threshold: 8.0, block_attn_res: true}
+    - {run_id: w1_simp_nvfp4, wave: 1, topology: simplicial-w2, stage_mode: s2, precision: nvfp4-4bit}
+    - {run_id: w1_h24ltf_bf16, wave: 1, topology: hybrid-24-lin-then-full, stage_mode: s1_s2, precision: bf16}
+    - {run_id: w1_h24ltf_nvfp4, wave: 1, topology: hybrid-24-lin-then-full, stage_mode: s1_s2, precision: nvfp4-4bit}
+    - {run_id: w1_h24ltf_nvfp4_smart, wave: 1, topology: hybrid-24-lin-then-full, stage_mode: s1_s2, precision: nvfp4-4bit, mlp_activation: softcapped_swiglu, mlp_softcap: 30.0, qk_norm_mode: rmsnorm_clip, qk_l2_clip_threshold: 8.0, block_attn_res: true}
+    - {run_id: w1_h36p31_bf16, wave: 1, topology: hybrid-36-p31, stage_mode: s1_s2, precision: bf16}
+    - {run_id: w1_h36p31_nvfp4, wave: 1, topology: hybrid-36-p31, stage_mode: s1_s2, precision: nvfp4-4bit}
+    - {run_id: w1_h36p31_nvfp4_smart, wave: 1, topology: hybrid-36-p31, stage_mode: s1_s2, precision: nvfp4-4bit, mlp_activation: softcapped_swiglu, mlp_softcap: 30.0, qk_norm_mode: rmsnorm_clip, qk_l2_clip_threshold: 8.0, block_attn_res: true}
+    # Wave 2 (1B): Flagship matched 1B comparisons
+    - {run_id: w2_norm_1b_nvfp4_smart, wave: 2, topology: normal, stage_mode: s2, precision: nvfp4-4bit, nominal_tokens: 1000341504, mlp_activation: softcapped_swiglu, mlp_softcap: 30.0, qk_norm_mode: rmsnorm_clip, qk_l2_clip_threshold: 8.0, block_attn_res: true}
+    - {run_id: w2_h24ltf_1b_bf16, wave: 2, topology: hybrid-24-lin-then-full, stage_mode: s1_s2, precision: bf16, nominal_tokens: 1000341504}

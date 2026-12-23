@@ -1,0 +1,41 @@
+# Portable experiment contract: GLM-5 / GLM-5.4 Looped (MLA + Shared DSA + Sinkhorn mHC + MTP) on Dolma3
+experiment: glm5-r1-loop-dolma3
+backend:
+  compute: tilelang-0.1.15
+  compile_backend: aot_eager
+dataset:
+  manifest: ${ARCHLAB_DOLMA3_MANIFEST}
+  val_split: final
+  eot_token_id: 50256
+  sequence: 2048
+model:
+  arch: glm5_loop
+  preset: glm5-r1-loop
+  use_dsa: true
+  shared_dsa_indexer: true
+  use_mhc: true
+  use_mtp: true
+  precision: nvfp4-4bit
+  quantize_trunk: moe_only
+  ep: false
+  gradient_checkpointing: false
+  compensation_parameters: 0
+training:
+  world_size: 8
+  microbatch: 8
+  accumulation: 8
+  steps: 60
+  optimizer: headwise_muon
+  lr: 3.0e-4
+  schedule: wsd
+  min_lr_ratio: 0.05
+  weight_decay: 0.1
+  grad_clip: 1.0
+  head_chunk: 32768
+  eval_every: 20
+  eval_batches: 4
+  warmup_measure_steps: 2
+  seed: 42
+outputs:
+  output_dir: ${ARCHLAB_OUTPUT_DIR}
+  checkpoint_dir: ${ARCHLAB_CHECKPOINT_DIR}

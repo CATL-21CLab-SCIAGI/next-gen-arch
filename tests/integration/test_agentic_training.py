@@ -24,12 +24,12 @@ def _deployment():
 
 
 def _tiny_policy(snapshot):
-    from archlab.architectures.limite_adapter import (
+    from archlab.architectures.limite import upstream_classes
+    from archlab.architectures.limite_conversion import (
         LimiteAdapterConfig,
         install_adapters,
         set_trainable_mode,
     )
-    from archlab.architectures.limite_loader import upstream_classes
 
     config_class, model_class = upstream_classes(snapshot)
     config = config_class.from_pretrained(snapshot, local_files_only=True)
@@ -332,7 +332,7 @@ def _check_worker_parity(source, root, prompts, context, tmp_path, description, 
               max_num_batched_tokens=prefill_budget,
               enable_prefix_caching=False, seed=42, tensor_parallel_size=1,
               logprobs_mode="processed_logprobs",
-              worker_extension_cls=("archlab.training.qualification_serving.ConversionQualificationWorker"
+              worker_extension_cls=("archlab.training.serving.ConversionQualificationWorker"
                                     if converted else "archlab.training.serving.QualificationWorker"),
               attention_config=attention_config)
     if converted:
@@ -348,7 +348,7 @@ def _check_worker_parity(source, root, prompts, context, tmp_path, description, 
     actor = source.to(device="cuda").eval()
     original_control = None
     if converted:
-        from archlab.architectures.limite_loader import load_model
+        from archlab.architectures.limite import load_model
 
         config = json.loads((root / "config.json").read_text())
         original_control = load_model(config["publisher_snapshot"], attn_implementation="flash_attention_2")
@@ -672,12 +672,12 @@ def test_native_context_forward_backward_memory(tmp_path):
 
     import torch.distributed as dist
 
-    import_module("archlab.training.megatron")  # verified FA4 namespace before TE
+    import_module("archlab.training.megatron")  # container FA4 namespace before TE
     from megatron.core import parallel_state
     from megatron.core.optimizer.clip_grads import get_grad_norm_fp32
     from verl.workers.engine.megatron.transformer_impl import MegatronEngineWithLMHead
 
-    from archlab.architectures.limite_head import chunked_logits_processor
+    from archlab.architectures.limite import chunked_logits_processor
     from archlab.training.limite import LimiteForCausalLM
     from archlab.training.limite_artifacts import verify_export
 
