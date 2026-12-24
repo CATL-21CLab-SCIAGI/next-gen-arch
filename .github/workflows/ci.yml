@@ -1,0 +1,21 @@
+name: Publication Hygiene
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: Audit publication boundary and secret hygiene
+        run: PYTHONPATH=src python3 -m archlab.evaluation.publication_audit --output /tmp/publication-audit.json
