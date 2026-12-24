@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -31,7 +32,7 @@ from archlab.evaluation.inkling_verifiers import (
     verify_visual_arc_grid,
 )
 
-MODEL_DIR = Path("/mnt/oss/models/Inkling-2-Mini")
+MODEL_DIR = Path(os.environ.get("ARCHLAB_MODEL_PATH", "__missing__"))
 
 
 def test_canonicalize_and_expand_image_placeholders() -> None:
@@ -75,7 +76,7 @@ def test_canonicalize_and_expand_image_placeholders() -> None:
         expand_image_placeholders(ids, [3])
 
 
-@pytest.mark.skipif(not MODEL_DIR.exists(), reason="/mnt/oss/models/Inkling-2-Mini not available")
+@pytest.mark.skipif(not MODEL_DIR.exists(), reason="model not available")
 def test_render_sft_conversation_with_official_tokenizer() -> None:
     tok = AutoTokenizer.from_pretrained(str(MODEL_DIR), trust_remote_code=False)
     msgs = [

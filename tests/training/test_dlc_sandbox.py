@@ -14,7 +14,7 @@ import pytest
 
 from archlab.training import dlc_sandbox
 
-ROOT = Path(os.environ.get("ARCHLAB_DLC_SANDBOX_IMAGES", "/mnt/nas/evergreen/sandbox-images/mimo-v2.6-rl-oss"))
+ROOT = Path(os.environ.get("ARCHLAB_DLC_SANDBOX_IMAGES", ""))
 IMAGE = "xiaomimimo/mimo-v2.6-rl-oss@sha256:4fb3e32d0e57e2c2f5b8819202ed4c5bf622e8b40adb5c787aead7f9885efa61"
 
 
@@ -225,7 +225,7 @@ def test_client_ignores_environment_proxy_and_skips_bad_servers(fake_server, mon
 
 
 def test_images_prefer_stable_pool_servers():
-    servers = [f"http://192.168.0.{i}:8765" for i in range(48)]
+    servers = [f"http://198.51.100.{i}:8765" for i in range(48)]
     order = dlc_sandbox._affinity_order(IMAGE, servers)
     assert sorted(order) == sorted(servers)  # every server stays reachable as a fallback
     assert order == dlc_sandbox._affinity_order(IMAGE, list(reversed(servers)))  # independent of listing order

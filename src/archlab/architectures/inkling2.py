@@ -1,4 +1,4 @@
-"""Native Inkling-2-Mini & looped EP8 SM103 MoE architecture implementation."""
+"""Native Inkling-2-Mini & looped EP8 block-scaled MoE architecture implementation."""
 
 import hashlib
 import json
@@ -223,6 +223,16 @@ class NativeInkling2Config:
             loop_num_passes=3, loop_gate_rank=64, loop_controller="cross_pass",
             log_scaling_n_floor=8192, max_position_embeddings=131072,
         ),
+        "r1-loop-q38": dict(
+            vocab_size=248320, unpadded_vocab_size=248077, hidden_size=1024, moe_intermediate_size=512,
+            eos_token_id=248044, image_token_id=248056, pad_token_id=248044,
+            num_hidden_layers=12, num_attention_heads=8, num_key_value_heads=2, head_dim=128,
+            swa_num_attention_heads=8, swa_num_key_value_heads=2, swa_head_dim=128, sliding_window_size=512,
+            d_rel=16, rel_extent=512, n_routed_experts=32, num_experts_per_tok=4, route_scale=4.0,
+            n_layers_per_attn_res_block=4, global_interval=4, loop_core_start=3, loop_core_end=9,
+            loop_num_passes=3, loop_gate_rank=64, loop_controller="cross_pass",
+            log_scaling_n_floor=8192, max_position_embeddings=131072,
+        ),
         "r1.5-loop": dict(
             vocab_size=201024, unpadded_vocab_size=200058, hidden_size=1280, moe_intermediate_size=640,
             eos_token_id=200006, image_token_id=200054, pad_token_id=199999,
@@ -412,6 +422,7 @@ class Inkling2SlidingAttention(_Inkling2AttentionBase):
         vh = hidden_states if value_hidden_states is None else value_hidden_states
         normal_bf16 = (not self.use_simplicial) and (not self.use_triadic) and hidden_states.is_cuda and dtype == torch.bfloat16
         r_raw = sink_raw = None
+        tri_preproj = None
         if normal_bf16 and kh is hidden_states and vh is hidden_states and all(
             _is_plain_bf16_linear(m) for m in (self.q_proj, self.k_proj, self.v_proj, self.gate_proj, self.r_proj, self.sink_proj)
         ):
@@ -428,6 +439,44 @@ class Inkling2SlidingAttention(_Inkling2AttentionBase):
                 kp_raw, vp_raw = _fused_aligned_projections(kh, (self.k_proj, self.v_proj))
             else:
                 kp_raw, vp_raw = self.k_proj(kh), self.v_proj(vh)
+        elif self.use_triadic and hidden_states.is_cuda and dtype == torch.bfloat16:
+            has_q2k2 = int(self.triadic_e) > 1
+            tri_mods = (
+                (self.triadic_q2, self.triadic_k2, self.triadic_decay, self.triadic_beta)
+                if has_q2k2
+                else (self.triadic_decay, self.triadic_beta)
+            )
+            if kh is hidden_states and vh is hidden_states and all(
+                _is_plain_bf16_linear(m) for m in (self.q_proj, self.k_proj, self.v_proj, self.gate_proj, *tri_mods)
+            ):
+                outs = _fused_aligned_projections(
+                    hidden_states, (self.q_proj, self.k_proj, self.v_proj, self.gate_proj, *tri_mods)
+                )
+                qp_raw, kp_raw, vp_raw, gate = outs[:4]
+                tri_preproj = outs[4:] if has_q2k2 else (None, None, outs[4], outs[5])
+            elif all(_is_plain_bf16_linear(m) for m in (self.q_proj, self.gate_proj, *tri_mods)):
+                outs = _fused_aligned_projections(hidden_states, (self.q_proj, self.gate_proj, *tri_mods))
+                qp_raw, gate = outs[:2]
+                tri_preproj = outs[2:] if has_q2k2 else (None, None, outs[2], outs[3])
+                if kh is vh and _is_plain_bf16_linear(self.k_proj) and _is_plain_bf16_linear(self.v_proj):
+                    kp_raw, vp_raw = _fused_aligned_projections(kh, (self.k_proj, self.v_proj))
+                else:
+                    kp_raw, vp_raw = self.k_proj(kh), self.v_proj(vh)
+            elif kh is hidden_states and vh is hidden_states and all(
+                _is_plain_bf16_linear(m) for m in (self.q_proj, self.k_proj, self.v_proj, self.gate_proj)
+            ):
+                qp_raw, kp_raw, vp_raw, gate = _fused_aligned_projections(
+                    hidden_states, (self.q_proj, self.k_proj, self.v_proj, self.gate_proj)
+                )
+            elif _is_plain_bf16_linear(self.q_proj) and _is_plain_bf16_linear(self.gate_proj):
+                qp_raw, gate = _fused_aligned_projections(hidden_states, (self.q_proj, self.gate_proj))
+                if kh is vh and _is_plain_bf16_linear(self.k_proj) and _is_plain_bf16_linear(self.v_proj):
+                    kp_raw, vp_raw = _fused_aligned_projections(kh, (self.k_proj, self.v_proj))
+                else:
+                    kp_raw, vp_raw = self.k_proj(kh), self.v_proj(vh)
+            else:
+                qp_raw, kp_raw, vp_raw = self.q_proj(hidden_states), self.k_proj(kh), self.v_proj(vh)
+                gate = self.gate_proj(hidden_states)
         else:
             qp_raw, kp_raw, vp_raw = self.q_proj(hidden_states), self.k_proj(kh), self.v_proj(vh)
             gate = self.gate_proj(hidden_states)
@@ -445,7 +494,9 @@ class Inkling2SlidingAttention(_Inkling2AttentionBase):
                 self.short_window, self.sliding_window, self.scaling, self.simplicial_kernel, doc_id=doc_id,
             )
         elif self.use_triadic:
-            attn_out = forward_triadic_branch(self, hidden_states, q, k, v, self.scaling, doc_id=doc_id)
+            attn_out = forward_triadic_branch(
+                self, hidden_states, q, k, v, self.scaling, doc_id=doc_id, preprojected=tri_preproj
+            )
         else:
             if r_raw is None:
                 r_raw, sink_raw = self.r_proj(hidden_states), self.sink_proj(hidden_states)
@@ -1290,6 +1341,12 @@ def load_inkling2_mm(
     loop_passes: int = 0,
     loop_controller: str = "auto",
     varloop: bool = False,
+    attn_variant: str = "normal",
+    attn_scope: str = "global",
+    short_window: int = 4,
+    simplicial_kernel: str = "key_owned",
+    triadic_feature_dim: int = 4,
+    simp_zero_init: bool = False,
     gradient_checkpointing: bool = False,
     vision_gradient_checkpointing: bool = False,
     mtp_loss_weight: float = 0.0,
@@ -1305,6 +1362,9 @@ def load_inkling2_mm(
     overrides = _build_inkling2_overrides(
         seed=seed, ep_size=ep_size, ep_rank=ep_rank, num_experts=num_experts, num_layers=num_layers,
         loop_passes=loop_passes, loop_controller=loop_controller, varloop=varloop,
+        attn_variant=attn_variant, attn_scope=attn_scope, short_window=short_window,
+        simplicial_kernel=simplicial_kernel, triadic_feature_dim=triadic_feature_dim,
+        simp_zero_init=simp_zero_init,
         gradient_checkpointing=gradient_checkpointing, mtp_loss_weight=mtp_loss_weight,
         modality_router_sep=modality_router_sep,
         async_token_shift=async_token_shift,

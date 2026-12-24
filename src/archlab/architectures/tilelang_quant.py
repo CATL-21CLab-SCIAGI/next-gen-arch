@@ -1,6 +1,6 @@
-"""Pure TileLang SM103 NVFP4 / MXFP8 / BF16 GEMMs, quantizers, and MoE kernels.
+"""Pure TileLang block-scaled NVFP4 / MXFP8 / BF16 GEMMs, quantizers, and MoE kernels.
 
-Quantizers, dual-quantizers, transcoders, dense & grouped SM103 TMA-WS GEMMs,
+Quantizers, dual-quantizers, transcoders, dense & grouped block-scaled TMA-WS GEMMs,
 EP communication packers, and zero-sync MoE operators execute via
 ``@tilelang.jit`` (``T.prim_func`` + ``T.import_source`` / ``T.call_extern``)
 with zero CUTLASS ``load_inline`` or training/Megatron imports.
@@ -143,10 +143,10 @@ def _pad256_2d(x: torch.Tensor) -> tuple[torch.Tensor, int, int]:
 
 
 # ---------------------------------------------------------------------------
-# SM103 Block-Scaled TMA-WS GEMMs (@tilelang.jit)
+# block-scaled Block-Scaled TMA-WS GEMMs (@tilelang.jit)
 # ---------------------------------------------------------------------------
 
-SM103_GEMM_HELPERS = r"""
+BLK_GEMM_HELPERS = r"""
 #include <cuda_bf16.h>
 #include <cstdint>
 #include <tl_templates/cuda/tcgen_05.h>
@@ -399,7 +399,7 @@ def _tma_ws_spec(fmt: str, block_N: int, k_tile: int, num_stages: int | None):
 
 
 @tilelang.jit
-def _sm103_tma_ws_k(
+def _blk_tma_ws_k(
     kind: str,
     fmt: str,
     E: int,
@@ -454,7 +454,7 @@ def _sm103_tma_ws_k(
     ):
         with T.Kernel(N // block_N, grid_y, grid_z, threads=256) as (bx, by, bz):
             T.use_swizzle(panel_size=8)
-            T.import_source(SM103_GEMM_HELPERS)
+            T.import_source(BLK_GEMM_HELPERS)
             A_s = T.alloc_shared((num_stages * slot_mult, 128, 128), elem)
             B_s = T.alloc_shared((num_stages * slot_mult * n_sub, 128, 128), elem)
             SFA_s = T.alloc_shared((num_stages, sf_chunks, 128), "uint32")
@@ -611,7 +611,7 @@ def _tma_ws_wrap(
     num_stages: int | None,
     num_m_tiles: int = 1,
 ):
-    kern = _sm103_tma_ws_k(kind, fmt, E, M, N, K, block_N, k_tile, num_stages, num_m_tiles)
+    kern = _blk_tma_ws_k(kind, fmt, E, M, N, K, block_N, k_tile, num_stages, num_m_tiles)
     nv4 = fmt == "nvfp4"
 
     def run(*args):
@@ -639,38 +639,38 @@ def _tma_ws_wrap(
 
 
 def nvfp4_tma_ws(M: int, N: int, K: int, block_N: int = 256, k_tile: int = 256, num_stages: int = 4):
-    """SM103 warp-specialized TMA NVFP4 GEMM: `C = (A @ B^T) * outer_a[:, None] * outer_b[None, :]`."""
+    """block-scaled warp-specialized TMA NVFP4 GEMM: `C = (A @ B^T) * outer_a[:, None] * outer_b[None, :]`."""
     return _tma_ws_wrap("dense", "nvfp4", 1, M, N, K, block_N, k_tile, num_stages)
 
 
 def mxfp8_tma_ws(M: int, N: int, K: int, block_N: int = 256, num_stages: int = 2):
-    """SM103 warp-specialized TMA MXFP8 GEMM: `C = A @ B^T`."""
+    """block-scaled warp-specialized TMA MXFP8 GEMM: `C = A @ B^T`."""
     return _tma_ws_wrap("dense", "mxfp8", 1, M, N, K, block_N, 256, num_stages)
 
 
 def grouped_nvfp4_tma_ws(num_m_tiles: int, E: int, M_total: int, N: int, K: int, block_N: int = 256, num_stages: int = 4):
-    """SM103 grouped MoE TMA-WS NVFP4 forward/dX GEMM."""
+    """block-scaled grouped MoE TMA-WS NVFP4 forward/dX GEMM."""
     return _tma_ws_wrap("grouped_m", "nvfp4", E, M_total, N, K, block_N, 256, num_stages, num_m_tiles)
 
 
 def grouped_mxfp8_tma_ws(num_m_tiles: int, E: int, M_total: int, N: int, K: int, block_N: int = 256, num_stages: int = 2):
-    """SM103 grouped MoE TMA-WS MXFP8 forward/dX GEMM."""
+    """block-scaled grouped MoE TMA-WS MXFP8 forward/dX GEMM."""
     return _tma_ws_wrap("grouped_m", "mxfp8", E, M_total, N, K, block_N, 256, num_stages, num_m_tiles)
 
 
 def grouped_wgrad_nvfp4_tma_ws(E: int, M_out: int, N_out: int, K_total: int, block_N: int = 256, num_stages: int = 4):
-    """SM103 grouped MoE TMA-WS NVFP4 weight-gradient GEMM."""
+    """block-scaled grouped MoE TMA-WS NVFP4 weight-gradient GEMM."""
     return _tma_ws_wrap("grouped_wgrad", "nvfp4", E, M_out, N_out, K_total, block_N, 256, num_stages)
 
 
 def grouped_wgrad_mxfp8_tma_ws(E: int, M_out: int, N_out: int, K_total: int, block_N: int = 256, num_stages: int = 2):
-    """SM103 grouped MoE TMA-WS MXFP8 weight-gradient GEMM."""
+    """block-scaled grouped MoE TMA-WS MXFP8 weight-gradient GEMM."""
     return _tma_ws_wrap("grouped_wgrad", "mxfp8", E, M_out, N_out, K_total, block_N, 256, num_stages)
 
 
 @tilelang.jit(pass_configs=_JOINT_PASS_CFG)
 def grouped_bf16_tma_ws(num_m_tiles: int, E: int, M_total: int, N: int, K: int, trans_b: bool = False, block_N: int = 128, block_K: int = 64):
-    """SM103 TileLang BF16 grouped MoE forward/dX GEMM."""
+    """block-scaled TileLang BF16 grouped MoE forward/dX GEMM."""
     assert M_total % 128 == 0 and N % block_N == 0 and K % block_K == 0
     b_rows = (E * K) if trans_b else (E * N)
     b_cols = N if trans_b else K
@@ -707,7 +707,7 @@ def grouped_bf16_tma_ws(num_m_tiles: int, E: int, M_total: int, N: int, K: int, 
 
 @tilelang.jit(pass_configs=_FAST_MATH)
 def grouped_wgrad_bf16_tma_ws(E: int, M_out: int, N_out: int, K_total: int, block_N: int = 128, block_K: int = 64):
-    """SM103 TileLang BF16 grouped MoE weight-gradient GEMM."""
+    """block-scaled TileLang BF16 grouped MoE weight-gradient GEMM."""
     assert M_out % 128 == 0 and N_out % block_N == 0 and K_total % 256 == 0 and (256 % block_K == 0)
     sub_per_256 = 256 // block_K
 
@@ -745,7 +745,7 @@ def gemm_nvfp4(
     outer_x: torch.Tensor,
     outer_w: torch.Tensor,
 ) -> torch.Tensor:
-    """Execute pure-TileLang SM103 NVFP4 TMA-WS GEMM for padded UTCCP inputs."""
+    """Execute pure-TileLang block-scaled NVFP4 TMA-WS GEMM for padded UTCCP inputs."""
     m = int(xq.shape[0])
     n = int(wq.shape[0])
     k = int(xq.shape[1]) * 2
@@ -770,7 +770,7 @@ def gemm_mxfp8(
     sfx: torch.Tensor,
     sfw: torch.Tensor,
 ) -> torch.Tensor:
-    """Execute pure-TileLang SM103 MXFP8 TMA-WS GEMM for padded UTCCP inputs."""
+    """Execute pure-TileLang block-scaled MXFP8 TMA-WS GEMM for padded UTCCP inputs."""
     m, k = int(xq.shape[0]), int(xq.shape[1])
     n = int(wq.shape[0])
     block_n = 256 if (n % 256 == 0) else 128
@@ -3327,7 +3327,7 @@ def quantize_nvfp4_utccp(
     active_m: torch.Tensor | None = None,
     outer: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Quantize `[M, K]` BF16 matrix into SM103 UTCCP NVFP4 layout."""
+    """Quantize `[M, K]` BF16 matrix into block-scaled UTCCP NVFP4 layout."""
     if active_m is None and outer is None:
         return _quantize_nvfp4_impl(x, fused_swiglu=False, use_4over6=use_4over6, use_sr=use_sr, seed=seed)
     m, k = int(x.shape[0]), int(x.shape[1])
@@ -3352,7 +3352,7 @@ def quantize_mxfp8_utccp(
     seed: int = 0,
     active_m: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Quantize `[M, K]` BF16 matrix into SM103 UTCCP MXFP8 layout."""
+    """Quantize `[M, K]` BF16 matrix into block-scaled UTCCP MXFP8 layout."""
     if active_m is None:
         return _quantize_mxfp8_impl(x, fused_swiglu=False, use_sr=use_sr, seed=seed)
     m, k = int(x.shape[0]), int(x.shape[1])
@@ -3988,7 +3988,7 @@ _quantized_mlp_wrap_op.register_autograd(_quantized_mlp_bwd, setup_context=_quan
 
 
 class QuantizedLinear(nn.Module):
-    """Drop-in dense Linear running SM103 NVFP4/MXFP8 TMA-WS GEMMs with zero compensation params."""
+    """Drop-in dense Linear running block-scaled NVFP4/MXFP8 TMA-WS GEMMs with zero compensation params."""
 
     _is_quantized_linear: bool = True
 
@@ -4294,7 +4294,7 @@ def apply_limite_quantization(
 
 
 # ---------------------------------------------------------------------------
-# SM103 MoE, Segmented Quantization, & EP Communication Kernels (@tilelang.jit)
+# block-scaled MoE, Segmented Quantization, & EP Communication Kernels (@tilelang.jit)
 # ---------------------------------------------------------------------------
 
 QUANT_MOE_CUDA = TL_CUDA_PREAMBLE + r"""

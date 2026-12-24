@@ -33,7 +33,7 @@ from archlab.architectures.inkling2 import (
     load_inkling2_mm,
 )
 from archlab.architectures.limite import (
-    B300_BF16_PEAK,
+    DEFAULT_BF16_PEAK_FLOPS,
     NativeLimiteConfig,
     NativeLimiteForCausalLM,
     compile_limite_blocks,
@@ -73,7 +73,7 @@ from archlab.optimizers.headwise_muon import MasterAdamW, MasterHeadwiseMuon
 from archlab.training.expert_placement import SHARD_FORMAT, apply_layout, load_shard_and_layout
 from archlab.training.transplant import compute_lr, verify_oss_mount
 
-DEFAULT_DATA = "/mnt/data/trainnova-walter/ssm/data/ssm-dolma3-gpt2-3180m-20261108-v1/encoded-a1/manifest-final.json"
+DEFAULT_DATA = ""
 DEFAULT_PRESETS = {
     "inkling2": "matched-1b",
     "inkling2_mm": "mm-r2-q38",
@@ -316,6 +316,12 @@ def _build_model_and_meta(args: argparse.Namespace, device: torch.device, world:
             loop_passes=args.loop_passes,
             loop_controller=args.loop_controller,
             varloop=args.varloop,
+            attn_variant=args.variant,
+            attn_scope=args.attn_scope,
+            short_window=args.short_window,
+            simplicial_kernel=args.simplicial_kernel,
+            triadic_feature_dim=feat_dim,
+            simp_zero_init=args.simp_zero_init,
             gradient_checkpointing=args.grad_checkpoint,
             mtp_loss_weight=float(getattr(args, "mtp_loss_weight", 0.0) or 0.0),
             modality_router_sep=bool(getattr(args, "modality_router_sep", True)),
@@ -1392,7 +1398,7 @@ def main(argv: list[str] | None = None) -> None:
                         "grad_norm": float(grad_norm.item()),
                         "lr": float(lr_now),
                         "dt_sec": dt,
-                        "step_mfu": float(flops_per_tok * step_input_tokens / max(1e-9, dt) / (world * B300_BF16_PEAK)),
+                        "step_mfu": float(flops_per_tok * step_input_tokens / max(1e-9, dt) / (world * DEFAULT_BF16_PEAK_FLOPS)),
                     }
                     if mm_prefetcher is not None:
                         t_sup = float(step_loss[3].item())
@@ -1456,8 +1462,8 @@ def main(argv: list[str] | None = None) -> None:
                 _finalize_checkpoint_dir(ckpt_dir, end_step, args.keep_last, milestones, rank, world)
         wall_seconds = time.perf_counter() - wall_t0
 
-        train_mfu = float(flops_per_tok * measured_tokens / max(1e-9, measured_seconds) / (world * B300_BF16_PEAK)) if measured_seconds > 0 else 0.0
-        overall_mfu = float(flops_per_tok * seen_tokens / max(1e-9, wall_seconds) / (world * B300_BF16_PEAK))
+        train_mfu = float(flops_per_tok * measured_tokens / max(1e-9, measured_seconds) / (world * DEFAULT_BF16_PEAK_FLOPS)) if measured_seconds > 0 else 0.0
+        overall_mfu = float(flops_per_tok * seen_tokens / max(1e-9, wall_seconds) / (world * DEFAULT_BF16_PEAK_FLOPS))
         completed_steps = end_step - begin_step
         measured_steps = max(0, completed_steps - args.warmup_measure_steps)
         result = {
@@ -1487,7 +1493,7 @@ def main(argv: list[str] | None = None) -> None:
             "train_ms_per_step": float((measured_seconds * 1000.0 / max(1, measured_steps)) if measured_steps > 0 else 0.0),
             "training_mfu": train_mfu,
             "overall_mfu": overall_mfu,
-            "dense_bf16_peak": B300_BF16_PEAK,
+            "dense_bf16_peak": DEFAULT_BF16_PEAK_FLOPS,
             "warmup_measure_steps": args.warmup_measure_steps,
             "mfu_scope": "training steps after warmup in this invocation, including data fetch and optimizer",
             "overall_scope": "in-process setup through final validation and requested checkpoint writes",

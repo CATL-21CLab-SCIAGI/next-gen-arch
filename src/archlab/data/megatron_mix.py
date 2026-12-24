@@ -6,8 +6,10 @@ import bisect
 import glob
 import hashlib
 import json
+import os
 import queue
 import threading
+from collections import OrderedDict
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -23,19 +25,19 @@ QWEN38_383B_SPEC: dict[str, object] = {
     "format": "megatron-mix-v1",
     "preset": "qwen38-383b",
     "eos_token_id": QWEN38_EOS_ID,
-    "tokenizer": "/mnt/oss/models/Qwen3.8-27B",
+    "tokenizer": "",
     "domains": [
         {
             "name": "fineweb_edu",
-            "train_glob": "/mnt/oss/datasets/tokenized/fineweb-edu-100b-qwen38-de4b8e4d43b9/train/part-*.bin",
-            "val_glob": "/mnt/oss/datasets/tokenized/fineweb-edu-100b-qwen38-de4b8e4d43b9/val/part-*.bin",
+            "train_glob": "data/fineweb-edu-100b-qwen38-de4b8e4d43b9/train/part-*.bin",
+            "val_glob": "data/fineweb-edu-100b-qwen38-de4b8e4d43b9/val/part-*.bin",
             "reserve_val_tokens": 0,
             "stage1_weight": 0.30,
             "stage2_weight": 0.12,
         },
         {
             "name": "nemotron_rqa",
-            "train_glob": "/mnt/oss/datasets/tokenized/nemotron-pretraining-specialized-v1-indexed/shards/Nemotron-Pretraining-Specialized-v1/Nemotron-Pretraining-RQA/*.bin",
+            "train_glob": "data/nemotron-pretraining-specialized-v1-indexed/shards/Nemotron-Pretraining-Specialized-v1/Nemotron-Pretraining-RQA/*.bin",
             "val_glob": None,
             "reserve_val_tokens": DEFAULT_RESERVE_VAL_TOKENS,
             "stage1_weight": 0.28,
@@ -43,7 +45,7 @@ QWEN38_383B_SPEC: dict[str, object] = {
         },
         {
             "name": "nemotron_stem",
-            "train_glob": "/mnt/oss/datasets/tokenized/nemotron-pretraining-specialized-v1-indexed/shards/Nemotron-Pretraining-Specialized-v1/Nemotron-Pretraining-STEM-SFT/*.bin",
+            "train_glob": "data/nemotron-pretraining-specialized-v1-indexed/shards/Nemotron-Pretraining-Specialized-v1/Nemotron-Pretraining-STEM-SFT/*.bin",
             "val_glob": None,
             "reserve_val_tokens": DEFAULT_RESERVE_VAL_TOKENS,
             "stage1_weight": 0.22,
@@ -51,7 +53,7 @@ QWEN38_383B_SPEC: dict[str, object] = {
         },
         {
             "name": "nemotron_math",
-            "train_glob": "/mnt/oss/datasets/tokenized/nemotron-pretraining-specialized-v1-indexed/shards/Nemotron-Pretraining-Specialized-v1/Nemotron-Pretraining-Math-Textbooks/*.bin",
+            "train_glob": "data/nemotron-pretraining-specialized-v1-indexed/shards/Nemotron-Pretraining-Specialized-v1/Nemotron-Pretraining-Math-Textbooks/*.bin",
             "val_glob": None,
             "reserve_val_tokens": DEFAULT_RESERVE_VAL_TOKENS,
             "stage1_weight": 0.09,
@@ -59,7 +61,7 @@ QWEN38_383B_SPEC: dict[str, object] = {
         },
         {
             "name": "nemotron_reasoning",
-            "train_glob": "/mnt/oss/datasets/tokenized/nemotron-pretraining-specialized-v1-indexed/shards/Nemotron-Pretraining-Specialized-v1/Nemotron-Pretraining-InfiniByte-Reasoning/*.bin",
+            "train_glob": "data/nemotron-pretraining-specialized-v1-indexed/shards/Nemotron-Pretraining-Specialized-v1/Nemotron-Pretraining-InfiniByte-Reasoning/*.bin",
             "val_glob": None,
             "reserve_val_tokens": DEFAULT_RESERVE_VAL_TOKENS,
             "stage1_weight": 0.06,
@@ -67,7 +69,7 @@ QWEN38_383B_SPEC: dict[str, object] = {
         },
         {
             "name": "nemotron_wiki",
-            "train_glob": "/mnt/oss/datasets/tokenized/nemotron-pretraining-specialized-v1-indexed/shards/Nemotron-Pretraining-Specialized-v1/Nemotron-Pretraining-Wiki-Rewrite/*.bin",
+            "train_glob": "data/nemotron-pretraining-specialized-v1-indexed/shards/Nemotron-Pretraining-Specialized-v1/Nemotron-Pretraining-Wiki-Rewrite/*.bin",
             "val_glob": None,
             "reserve_val_tokens": DEFAULT_RESERVE_VAL_TOKENS,
             "stage1_weight": 0.03,
@@ -75,7 +77,7 @@ QWEN38_383B_SPEC: dict[str, object] = {
         },
         {
             "name": "nemotron_scicode",
-            "train_glob": "/mnt/oss/datasets/tokenized/nemotron-pretraining-specialized-v1-indexed/shards/Nemotron-Pretraining-Specialized-v1/Nemotron-Pretraining-Scientific-Coding/*.bin",
+            "train_glob": "data/nemotron-pretraining-specialized-v1-indexed/shards/Nemotron-Pretraining-Specialized-v1/Nemotron-Pretraining-Scientific-Coding/*.bin",
             "val_glob": None,
             "reserve_val_tokens": DEFAULT_RESERVE_VAL_TOKENS,
             "stage1_weight": 0.02,
@@ -128,6 +130,41 @@ class _FeistelPermuter:
                 return x
 
 
+class _StripedBlockPermuter:
+    """O(1) stateless bijection that groups random contiguous blocks into cache-friendly stripes.
+
+    Partitions `[0, n)` into `n_full_blocks = n // block_windows` contiguous blocks plus an optional
+    remainder tail. Block IDs are permuted per epoch via `_FeistelPermuter`, and within each stripe
+    of `stripe_blocks` blocks consecutive draws cycle across distinct blocks at `inner_pos = 0, 1, ...`
+    so each 2 MiB block fetch amortizes across `block_windows` draws while keeping steps diverse.
+    """
+
+    def __init__(self, n: int, seed: int, block_windows: int = 256, stripe_blocks: int = 32):
+        if n <= 0 or block_windows < 1 or stripe_blocks < 1:
+            raise ValueError("invalid striped permuter geometry")
+        self.n = int(n)
+        self.seed = int(seed) & 0xFFFFFFFFFFFFFFFF
+        self.block_windows = int(block_windows)
+        self.stripe_blocks = int(stripe_blocks)
+        self.n_full_blocks = self.n // self.block_windows
+        self.n_full_items = self.n_full_blocks * self.block_windows
+        self.stripe_items = self.stripe_blocks * self.block_windows
+        self.block_perm = _FeistelPermuter(max(1, self.n_full_blocks), self.seed)
+
+    def map_index(self, idx: int) -> int:
+        if self.n == 1:
+            return 0
+        epoch, pos = divmod(int(idx), self.n)
+        if pos >= self.n_full_items or self.n_full_blocks == 0:
+            return pos
+        stripe_idx, offset = divmod(pos, self.stripe_items)
+        stripe_base = stripe_idx * self.stripe_blocks
+        g = min(self.stripe_blocks, self.n_full_blocks - stripe_base)
+        inner_pos, slot = divmod(offset, g)
+        blk = self.block_perm.map_index(epoch * self.n_full_blocks + stripe_base + slot)
+        return blk * self.block_windows + inner_pos
+
+
 @dataclass(frozen=True)
 class _BinSegment:
     path: Path
@@ -139,14 +176,33 @@ class _BinSegment:
 
 
 class _DomainReader:
-    """Memmap reader for one domain across a list of byte-disjoint `.bin` token intervals."""
+    """Reader for one domain across byte-disjoint `.bin` intervals (striped `os.pread` cache or memmap)."""
 
-    def __init__(self, name: str, segments: list[tuple[Path, int, int]], sequence: int, seed: int, shuffle: bool):
+    def __init__(
+        self,
+        name: str,
+        segments: list[tuple[Path, int, int]],
+        sequence: int,
+        seed: int,
+        shuffle: bool,
+        *,
+        block_windows: int = 256,
+        stripe_blocks: int = 32,
+        cache_blocks: int | None = None,
+    ):
         self.name = name
         self.sequence = int(sequence)
+        self.block_windows = int(block_windows)
+        self.stripe_blocks = int(stripe_blocks)
         self.segments: list[_BinSegment] = []
         self._mmaps: list[np.memmap] = []
+        self._fds: list[int] = []
         self._cum_ends: list[int] = []
+        self._cache: OrderedDict[tuple[int, int], np.ndarray] = OrderedDict()
+        self._inflight: dict[tuple[int, int], threading.Event] = {}
+        self._cache_lock = threading.Lock()
+        self._cache_maxsize = max(48, self.stripe_blocks + 16) if cache_blocks is None else max(1, int(cache_blocks))
+        self._closed = False
         cur = 0
         self.total_tokens = 0
         for p, start_tok, num_tok in segments:
@@ -154,9 +210,6 @@ class _DomainReader:
             if n_win <= 0:
                 continue
             rp = p.resolve()
-            total_file_tok = rp.stat().st_size // 4
-            mm = np.memmap(rp, dtype="<i4", mode="r", shape=(total_file_tok,))
-            self._mmaps.append(mm)
             self.segments.append(_BinSegment(p, rp, int(start_tok), int(num_tok), n_win, cur))
             cur += n_win
             self._cum_ends.append(cur)
@@ -165,15 +218,107 @@ class _DomainReader:
             raise ValueError(f"Domain {name!r} has zero complete windows for sequence={sequence}")
         self.total_windows = cur
         dom_seed = (int(seed) ^ int.from_bytes(hashlib.sha256(name.encode()).digest()[:8], "little")) if shuffle else 0
-        self.perm = _FeistelPermuter(self.total_windows, dom_seed)
+        self.use_striped = bool(shuffle and self.total_windows >= self.block_windows * 4)
+        if self.use_striped:
+            self.perm: _FeistelPermuter | _StripedBlockPermuter = _StripedBlockPermuter(
+                self.total_windows, dom_seed, block_windows=self.block_windows, stripe_blocks=self.stripe_blocks
+            )
+            for seg in self.segments:
+                self._fds.append(os.open(seg.resolved, os.O_RDONLY))
+        else:
+            self.perm = _FeistelPermuter(self.total_windows, dom_seed)
+            for seg in self.segments:
+                total_file_tok = seg.resolved.stat().st_size // 4
+                self._mmaps.append(np.memmap(seg.resolved, dtype="<i4", mode="r", shape=(total_file_tok,)))
+
+    def _pread_block(self, si: int, block_start_win: int) -> np.ndarray:
+        seg = self.segments[si]
+        fd = self._fds[si]
+        count = min(self.block_windows, seg.n_windows - block_start_win)
+        n_tok = count * self.sequence + 1
+        n_bytes = n_tok * 4
+        byte_off = (seg.start_tok + block_start_win * self.sequence) * 4
+        buf = bytearray(n_bytes)
+        mv = memoryview(buf)
+        done = 0
+        while done < n_bytes:
+            chunk = os.pread(fd, n_bytes - done, byte_off + done)
+            if not chunk:
+                raise EOFError(
+                    f"Short pread on {seg.resolved} at offset {byte_off + done}: got {done}/{n_bytes} bytes"
+                )
+            end = done + len(chunk)
+            mv[done:end] = chunk
+            done = end
+        return np.frombuffer(buf, dtype="<i4")
+
+    def _get_block(self, si: int, block_start_win: int) -> np.ndarray:
+        key = (si, block_start_win)
+        while True:
+            with self._cache_lock:
+                cached = self._cache.get(key)
+                if cached is not None:
+                    self._cache.move_to_end(key)
+                    return cached
+                ev = self._inflight.get(key)
+                if ev is None:
+                    ev = threading.Event()
+                    self._inflight[key] = ev
+                    owner = True
+                else:
+                    owner = False
+            if owner:
+                break
+            ev.wait()
+        arr: np.ndarray | None = None
+        try:
+            arr = self._pread_block(si, block_start_win)
+            return arr
+        finally:
+            with self._cache_lock:
+                if arr is not None:
+                    self._cache[key] = arr
+                    self._cache.move_to_end(key)
+                    while len(self._cache) > self._cache_maxsize:
+                        self._cache.popitem(last=False)
+                done_ev = self._inflight.pop(key, None)
+                if done_ev is not None:
+                    done_ev.set()
 
     def read_window(self, draw_idx: int, out_row: np.ndarray) -> None:
         w = self.perm.map_index(int(draw_idx))
         si = bisect.bisect_right(self._cum_ends, w)
         seg = self.segments[si]
         local_w = w - seg.cum_start
+        if self.use_striped:
+            block_start = (local_w // self.block_windows) * self.block_windows
+            in_block = local_w - block_start
+            blk = self._get_block(si, block_start)
+            off = in_block * self.sequence
+            out_row[:] = blk[off : off + self.sequence + 1]
+            return
         off = seg.start_tok + local_w * self.sequence
         out_row[:] = self._mmaps[si][off : off + self.sequence + 1]
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        fds, self._fds = self._fds, []
+        for fd in fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        with self._cache_lock:
+            self._cache.clear()
+        self._mmaps.clear()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
 
 def _build_macro_schedule(weights: list[float], period: int, seed: int) -> tuple[list[int], list[int], list[list[int]]]:
@@ -265,6 +410,9 @@ class MegatronMixWindows:
         max_rows: int = 0,
         *,
         stage2_start_window: int | None = None,
+        block_windows: int = 256,
+        stripe_blocks: int = 32,
+        cache_blocks: int | None = None,
     ):
         if type(sequence) is not int or sequence < 1 or max_rows < 0:
             raise ValueError("invalid sequence or max_rows")
@@ -277,6 +425,8 @@ class MegatronMixWindows:
         self.seed = int(seed)
         self.eos_token_id = int(spec.get("eos_token_id", QWEN38_EOS_ID))
         self.stage2_start_window = stage2_start_window
+        self.block_windows = int(block_windows)
+        self.stripe_blocks = int(stripe_blocks)
 
         self.domains: list[_DomainReader] = []
         self.domain_index: dict[str, int] = {}
@@ -285,7 +435,16 @@ class MegatronMixWindows:
         shuffle_doms = self.split == "train" and self.seed != 0
         for idx, entry in enumerate(spec["domains"]):
             segs = _resolve_domain_segments(entry, self.split)
-            dom = _DomainReader(str(entry["name"]), segs, self.sequence, self.seed + idx * 131, shuffle=shuffle_doms)
+            dom = _DomainReader(
+                str(entry["name"]),
+                segs,
+                self.sequence,
+                self.seed + idx * 131,
+                shuffle=shuffle_doms,
+                block_windows=self.block_windows,
+                stripe_blocks=self.stripe_blocks,
+                cache_blocks=cache_blocks,
+            )
             self.domain_index[dom.name] = len(self.domains)
             self.domains.append(dom)
             s1_weights.append(float(entry.get("stage1_weight", 1.0)))
@@ -299,18 +458,21 @@ class MegatronMixWindows:
         self.total_tokens = sum(d.total_tokens for d in self.domains)
         # Expose `len(windows)` cleanly while marking `shard_windows = None` so pretrain skips uint16 fixed shortcut.
         self.windows = range(self.total_windows)
-        self.order_sha256 = hashlib.sha256(
-            json.dumps(
-                {
-                    "preset": spec.get("preset", "custom"),
-                    "split": self.split,
-                    "seq": self.sequence,
-                    "seed": self.seed,
-                    "domains": [(d.name, d.total_windows, d.total_tokens) for d in self.domains],
-                },
-                sort_keys=True,
-            ).encode()
-        ).hexdigest()
+        hash_payload: dict[str, object] = {
+            "preset": spec.get("preset", "custom"),
+            "split": self.split,
+            "seq": self.sequence,
+            "seed": self.seed,
+            "domains": [(d.name, d.total_windows, d.total_tokens) for d in self.domains],
+        }
+        if any(d.use_striped for d in self.domains):
+            hash_payload["block_windows"] = self.block_windows
+            hash_payload["stripe_blocks"] = self.stripe_blocks
+        self.order_sha256 = hashlib.sha256(json.dumps(hash_payload, sort_keys=True).encode()).hexdigest()
+
+    def close(self) -> None:
+        for dom in self.domains:
+            dom.close()
 
     def assert_disjoint(self, other) -> None:
         if not isinstance(other, MegatronMixWindows):
@@ -417,8 +579,8 @@ class AsyncTextStepPrefetcher:
         mm_indices_fn: Callable[[int, int], set[int]] | None = None,
         *,
         device: torch.device | None = None,
-        prefetch_steps: int = 2,
-        num_workers: int = 8,
+        prefetch_steps: int = 4,
+        num_workers: int = 16,
     ):
         self.dataset = dataset
         self.begin_step = int(begin_step)

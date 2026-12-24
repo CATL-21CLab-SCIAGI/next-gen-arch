@@ -8,13 +8,13 @@ from torch import nn
 from torch.nn import functional as F
 
 from archlab.architectures.qwen38_mixers import (
-    B300_BF16_PEAK_FLOPS,
+    DEFAULT_BF16_PEAK_FLOPS,
     Qwen38MixerConfig,
     SimplicialShortBranch,
     TriadicGDNBranch,
     attach_qwen38_branches,
     branch_params_per_layer,
-    compute_b300_mfu,
+    compute_mfu,
     grouped_swiglu_experts,
     qwen38_param_breakdown,
     qwen38_useful_flops_per_token,
@@ -269,9 +269,9 @@ def test_param_breakdown_and_flops_and_mfu() -> None:
 
     flops = qwen38_useful_flops_per_token(simp_cfg, seq_len=2048)
     assert flops["train_fwd_bwd_flops_per_token"] == pytest.approx(3.0 * flops["forward_flops_per_token"])
-    assert flops["b300_peak_flops_per_gpu"] == B300_BF16_PEAK_FLOPS
+    assert flops["peak_bf16_flops_per_gpu"] == DEFAULT_BF16_PEAK_FLOPS
 
-    mfu = compute_b300_mfu(100_000, 10.0, simp_cfg, num_gpus=8, seq_len=2048, is_training=True)
+    mfu = compute_mfu(100_000, 10.0, simp_cfg, num_gpus=8, seq_len=2048, is_training=True)
     assert 0.0 < mfu < 1.0
 
 

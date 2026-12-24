@@ -341,7 +341,7 @@ def test_render_campaign_reports_creates_valid_outputs(tmp_path: Path):
             "ffn_param_delta": 0,
             "active_params_per_token": 4.2e9,
             "train_fwd_bwd_flops_per_token": 2.6e10,
-            "b300_peak_flops_per_gpu": 2.25e15,
+            "peak_bf16_flops_per_gpu": 1.0e15,
             "timed_scope": "learner forward+backward",
             "rollout_tokens_per_sec": tok_s,
             "rollout_step_sec": 10.0,

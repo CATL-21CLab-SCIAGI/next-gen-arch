@@ -212,8 +212,8 @@ def validate_science(experiment: Experiment, config: DictConfig) -> None:
     if (rollout.custom.agent_framework.get("trajectory_validator") != "archlab.training.rollout.RolloutContract"
             or config.trainer.get("metrics_extension") != "archlab.training.metrics.step_metrics"):
         raise ValueError("the primary pilot requires validated rollout and performance contracts")
-    if config.ray_kwargs.ray_init.runtime_env.env_vars.get("VERL_MFU_DEVICE_NAME") != "B300":
-        raise ValueError("MFU hardware must reflect the actual B300 allocation")
+    if not config.ray_kwargs.ray_init.runtime_env.env_vars.get("VERL_MFU_DEVICE_NAME"):
+        raise ValueError("MFU hardware device name must be explicitly configured")
     if experiment.family == "qwen3_5":
         # Native package support differs from the Limite cache bridge. Model,
         # graph and hybrid-prefix-cache qualification is checked separately.

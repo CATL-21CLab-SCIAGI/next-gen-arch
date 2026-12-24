@@ -11,6 +11,7 @@ Contains no training/serving runtime or Megatron imports (enforced by tests/cont
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -32,7 +33,7 @@ from archlab.architectures.tilelang_delta import (
 )
 from archlab.architectures.tilelang_paged import tilelang_paged_attention
 
-B300_BF16_PEAK_FLOPS = 2.25e15
+DEFAULT_BF16_PEAK_FLOPS = float(os.environ.get("ARCHLAB_PEAK_BF16_FLOPS", "1.0e15"))
 
 # Qwen3.8-Flash-Next (qwen4_exp) backbone constants
 QWEN38_HIDDEN_SIZE = 2560
@@ -1011,11 +1012,11 @@ def qwen38_useful_flops_per_token(
         "active_params_per_token": float(p["trainable_backbone_params"] + routed_active_params),
         "forward_flops_per_token": fwd_total,
         "train_fwd_bwd_flops_per_token": train_fwd_bwd,
-        "b300_peak_flops_per_gpu": B300_BF16_PEAK_FLOPS,
+        "peak_bf16_flops_per_gpu": DEFAULT_BF16_PEAK_FLOPS,
     }
 
 
-def compute_b300_mfu(
+def compute_mfu(
     total_tokens: float,
     elapsed_sec: float,
     cfg: Qwen38MixerConfig,
@@ -1024,7 +1025,7 @@ def compute_b300_mfu(
     seq_len: int = 2048,
     is_training: bool = True,
 ) -> float:
-    """Compute Model FLOPs Utilization against NVIDIA B300 dense BF16 peak (2.25e15 FLOP/s/GPU)."""
+    """Compute Model FLOPs Utilization against dense BF16 reference peak per GPU (ARCHLAB_PEAK_BF16_FLOPS)."""
     if elapsed_sec <= 0 or total_tokens <= 0 or num_gpus <= 0:
         return 0.0
     flops_info = qwen38_useful_flops_per_token(cfg, seq_len=seq_len)
@@ -1033,4 +1034,4 @@ def compute_b300_mfu(
         if is_training
         else flops_info["forward_flops_per_token"]
     )
-    return float(total_tokens * per_tok) / (float(elapsed_sec) * float(num_gpus) * B300_BF16_PEAK_FLOPS)
+    return float(total_tokens * per_tok) / (float(elapsed_sec) * float(num_gpus) * DEFAULT_BF16_PEAK_FLOPS)

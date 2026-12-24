@@ -179,3 +179,59 @@ def test_mm_preset_loader_tiny_override_runs_without_oom() -> None:
     assert model.config.hidden_size == 1536
     assert model.vision_config.text_hidden_size == 1536
     assert len(model.model.layers) == 2
+
+
+def test_r1_loop_q38_triadic_mm_and_mixed_fp4_fp8() -> None:
+    cfg = NativeInkling2Config("r1-loop-q38")
+    assert cfg.vocab_size == 248320 and cfg.unpadded_vocab_size == 248077
+    assert cfg.eos_token_id == 248044 and cfg.image_token_id == 248056 and cfg.pad_token_id == 248044
+    assert cfg.hidden_size == 1024 and cfg.moe_intermediate_size == 512
+    assert cfg.num_hidden_layers == 12 and cfg.n_routed_experts == 32 and cfg.num_experts_per_tok == 4
+    assert (cfg.loop_core_start, cfg.loop_core_end, cfg.loop_num_passes) == (3, 9, 3)
+
+    model = load_inkling2_mm(
+        "r1-loop-q38",
+        "vit-base-12l",
+        num_layers=4,
+        num_experts=8,
+        loop_passes=1,
+        attn_variant="triadic",
+        attn_scope="local",
+        triadic_feature_dim=4,
+        seed=13,
+    )
+    assert model.model.layers[0].self_attn.use_triadic is True
+    assert model.model.layers[1].self_attn.use_triadic is True
+    assert model.model.layers[2].self_attn.use_triadic is True
+    assert model.model.layers[3].is_full is True
+    assert not getattr(model.model.layers[3].self_attn, "use_triadic", False)
+
+    buf = io.BytesIO()
+    Image.new("RGB", (80, 80), (60, 120, 200)).save(buf, format="WEBP")
+    px, grid_thw = preprocess_inkling2_images([buf.getvalue()])
+    n_vis = int(grid_thw.prod(-1).sum().item())
+    x = torch.randint(10, 1000, (2, 32), dtype=torch.long)
+    x[0, 4 : 4 + n_vis] = cfg.image_token_id
+    doc_id = torch.full((2, 32), 2, dtype=torch.int32)
+    doc_id[:, 0] = 1
+    doc_id[:, 16] = 3
+    y = torch.randint(10, 1000, (2, 32), dtype=torch.long)
+    out = model(input_ids=x, labels=y, pixel_values=px, image_grid_thw=grid_thw, doc_id=doc_id)
+    assert torch.isfinite(out.loss)
+    out.loss.backward()
+    assert model.vision_tower.embeddings.patch_embedding.weight.grad is not None
+    assert torch.isfinite(model.vision_tower.embeddings.patch_embedding.weight.grad).all()
+    sa0 = model.model.layers[0].self_attn
+    for attr in ("triadic_q2", "triadic_k2", "triadic_decay", "triadic_beta"):
+        g = getattr(sa0, attr).weight.grad
+        assert g is not None and torch.isfinite(g).all()
+    assert sa0.triadic_A_log.grad is not None and torch.isfinite(sa0.triadic_A_log.grad).all()
+    assert sa0.triadic_dt_bias.grad is not None and torch.isfinite(sa0.triadic_dt_bias.grad).all()
+
+    qinfo = apply_student_quantization(model, "nvfp4-4bit", fp4_tail_layers=2, quantize_trunk="moe_only")
+    assert qinfo["quantized_moe_blocks"] == 4
+    assert qinfo["tail_mxfp8_layers"] == [2, 3]
+    assert model.model.layers[0].mlp.quant_mode == "nvfp4-4bit"
+    assert model.model.layers[1].mlp.quant_mode == "nvfp4-4bit"
+    assert model.model.layers[2].mlp.quant_mode == "mxfp8"
+    assert model.model.layers[3].mlp.quant_mode == "mxfp8"

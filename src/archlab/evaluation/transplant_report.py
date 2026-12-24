@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-B300_BF16_PEAK_FLOPS = 2.25e15
+DEFAULT_BF16_PEAK_FLOPS = float(os.environ.get("ARCHLAB_PEAK_BF16_FLOPS", "1.0e15"))
 
 
 def atomic_write_json(path: str | Path, payload: dict[str, Any]) -> None:
@@ -360,8 +360,8 @@ def _render_html_report(
         )
 
     mfu_svg = _svg_bar_chart(
-        "Stage-2 Training MFU & Throughput (NVIDIA B300)",
-        "Computed using 2.25e15 FLOP/s/GPU dense BF16 peak over timed steady-state s2 steps (post warmup).",
+        "Stage-2 Training MFU & Throughput (GPU)",
+        "Computed using ARCHLAB_PEAK_BF16_FLOPS dense BF16 peak over timed steady-state s2 steps (post warmup).",
         mfu_bars,
         unit="%",
     )
@@ -445,11 +445,11 @@ def _render_html_report(
     Campaign: <code>{html.escape(campaign_name)}</code> &middot;
     Completed runs: <b>{len(records)}</b> &middot;
     Updated: <code>{html.escape(payload['updated_at'])}</code> &middot;
-    Hardware: NVIDIA B300 (dense BF16 peak 2.25e15 FLOP/s/GPU)
+    Hardware: GPU (dense BF16 peak ARCHLAB_PEAK_BF16_FLOPS)
   </div>
 
   <div class="cards">
-    <div class="card"><div class="card-lbl">Completed Runs</div><div class="card-val"><b>{len(records)}</b></div><div class="card-sub">8x B300 per node</div></div>
+    <div class="card"><div class="card-lbl">Completed Runs</div><div class="card-val"><b>{len(records)}</b></div><div class="card-sub">multi-GPU node</div></div>
     <div class="card"><div class="card-lbl">Peak Stage-2 MFU</div><div class="card-val">{best_mfu_html}</div></div>
     <div class="card"><div class="card-lbl">Lowest Val CE@4096</div><div class="card-val">{best_ce_html}</div></div>
     <div class="card"><div class="card-lbl">Highest Math Pass@1</div><div class="card-val">{best_math_html}</div></div>
@@ -558,7 +558,7 @@ def generate_campaign_report(nas_campaign_root: str | Path) -> dict[str, Any]:
                     "training_mfu": d.get("training_mfu"),
                     "steady_step_sec": steady_sec,
                     "steady_tok_per_sec": steady_tok_s,
-                    "timed_scope": f"s2 steps > {warmup_steps} (dense BF16 peak 2.25e15/GPU)",
+                    "timed_scope": f"s2 steps > {warmup_steps} (dense BF16 peak ARCHLAB_PEAK_BF16_FLOPS)",
                     "ce_512": ev.get("ce_512"),
                     "kl_512": ev.get("kl_512"),
                     "ce_2048": ev.get("ce_2048"),
@@ -575,7 +575,7 @@ def generate_campaign_report(nas_campaign_root: str | Path) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "completed_runs": len(records),
-        "dense_bf16_peak_per_gpu": B300_BF16_PEAK_FLOPS,
+        "dense_bf16_peak_per_gpu": DEFAULT_BF16_PEAK_FLOPS,
         "runs": records,
     }
     atomic_write_json(root / "LEADERBOARD.json", payload)
@@ -585,7 +585,7 @@ def generate_campaign_report(nas_campaign_root: str | Path) -> dict[str, Any]:
         "",
         f"- **Completed runs:** {len(records)}",
         f"- **Updated:** `{payload['updated_at']}`",
-        "- **MFU Basis:** NVIDIA B300 dense BF16 peak `2.25e15` FLOP/s/GPU over steady-state `s2` steps after warmup.",
+        "- **MFU Basis:** GPU dense BF16 peak `ARCHLAB_PEAK_BF16_FLOPS` over steady-state `s2` steps after warmup.",
         "",
         "| Run ID | Topology | Precision | Smart Components | Param Delta | Tokens | Steady Tok/s | S2 MFU | CE@512 | CE@2048 | CE@4096 | Math Pass@1 | Rollout KL |",
         "| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",

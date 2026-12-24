@@ -13,7 +13,12 @@ import pytest
 import torch
 from PIL import Image
 
-from archlab.data.megatron_mix import AsyncTextStepPrefetcher, MegatronMixWindows, _FeistelPermuter
+from archlab.data.megatron_mix import (
+    AsyncTextStepPrefetcher,
+    MegatronMixWindows,
+    _FeistelPermuter,
+    _StripedBlockPermuter,
+)
 from archlab.data.multimodal import (
     EOS_ID,
     IMAGE_PAD_ID,
@@ -332,3 +337,94 @@ def test_async_text_step_prefetcher_parity_and_error(tmp_path: Path) -> None:
             fail_pref.next_step(0, torch.device("cpu"), doc_mask=False)
     finally:
         fail_pref.close()
+
+
+def test_striped_block_permuter_bijection_and_diversity() -> None:
+    for n, bw, sb in ((1, 4, 2), (17, 4, 3), (64, 4, 4), (105, 4, 8), (1100, 8, 32)):
+        p = _StripedBlockPermuter(n, seed=12345, block_windows=bw, stripe_blocks=sb)
+        m0 = [p.map_index(i) for i in range(n)]
+        assert len(set(m0)) == n
+        assert min(m0) == 0 and max(m0) == n - 1
+        m1 = [p.map_index(n + i) for i in range(n)]
+        assert len(set(m1)) == n
+        if n >= bw * 2:
+            assert m1 != m0
+    p32 = _StripedBlockPermuter(1024, seed=77, block_windows=8, stripe_blocks=32)
+    first32_blocks = {p32.map_index(i) // 8 for i in range(32)}
+    assert len(first32_blocks) == 32
+    # Second wave of 32 draws revisits the exact same 32 blocks at inner_pos=1
+    second32_blocks = {p32.map_index(32 + i) // 8 for i in range(32)}
+    assert second32_blocks == first32_blocks
+    assert {p32.map_index(32 + i) % 8 for i in range(32)} == {1}
+
+
+def test_megatron_mix_striped_block_pread_and_resume(tmp_path: Path) -> None:
+    seq = 16
+    # 2 shards per domain, with partial final block & reserve_val_tokens so segment boundaries are exercised.
+    a0 = _write_i32_shard(tmp_path / "a_0.bin", np.arange(0, 10_000, dtype=np.int32))
+    a1 = _write_i32_shard(tmp_path / "a_1.bin", np.arange(10_000, 21_500, dtype=np.int32))
+    a_val = _write_i32_shard(tmp_path / "a_val.bin", np.arange(90_000, 92_000, dtype=np.int32))
+    b0 = _write_i32_shard(tmp_path / "b_0.bin", np.arange(100_000, 112_000, dtype=np.int32))
+    spec = {
+        "format": "megatron-mix-v1",
+        "preset": "test-striped",
+        "eos_token_id": 248044,
+        "domains": [
+            {
+                "name": "dom_a",
+                "train_glob": str(tmp_path / "a_[01].bin"),
+                "val_glob": str(a_val),
+                "reserve_val_tokens": 0,
+                "stage1_weight": 0.6,
+                "stage2_weight": 0.3,
+            },
+            {
+                "name": "dom_b",
+                "train_glob": str(b0),
+                "val_glob": None,
+                "reserve_val_tokens": 1024,
+                "stage1_weight": 0.4,
+                "stage2_weight": 0.7,
+            },
+        ],
+    }
+    tr = MegatronMixWindows(spec, "train", sequence=seq, seed=42, block_windows=16, stripe_blocks=8, cache_blocks=12)
+    va = MegatronMixWindows(spec, "validation", sequence=seq, seed=0, block_windows=16, stripe_blocks=8)
+    try:
+        assert all(d.use_striped for d in tr.domains)
+        assert not any(d.use_striped for d in va.domains)
+        tr.assert_disjoint(va)
+
+        # Verify every window read matches raw shard token slices (across both segments and partial tail blocks)
+        raw_a = np.concatenate([np.fromfile(a0, dtype="<i4"), np.fromfile(a1, dtype="<i4")])
+        raw_b = np.fromfile(b0, dtype="<i4")[:-1024]
+        idxs = list(range(0, 1200, 3))
+        arr = tr.batch_numpy(idxs, stage=1)
+        for row, g_idx in enumerate(idxs):
+            d_idx, draw = tr._route_window(g_idx, stage=1)
+            dom = tr.domains[d_idx]
+            w = dom.perm.map_index(draw)
+            if d_idx == 0:
+                # Recompute segment offset manually
+                n0 = (10_000 - 1) // seq
+                if w < n0:
+                    off = w * seq
+                    exp = raw_a[off : off + seq + 1]
+                else:
+                    off = 10_000 + (w - n0) * seq
+                    exp = raw_a[off : off + seq + 1]
+            else:
+                off = w * seq
+                exp = raw_b[off : off + seq + 1]
+            assert np.array_equal(arr[row], exp)
+
+        # Resume determinism with a fresh reader instance
+        tr2 = MegatronMixWindows(spec, "train", sequence=seq, seed=42, block_windows=16, stripe_blocks=8, cache_blocks=12)
+        try:
+            assert tr.order_sha256 == tr2.order_sha256
+            assert np.array_equal(arr[:16], tr2.batch_numpy(idxs[:16], stage=1))
+        finally:
+            tr2.close()
+    finally:
+        tr.close()
+        va.close()

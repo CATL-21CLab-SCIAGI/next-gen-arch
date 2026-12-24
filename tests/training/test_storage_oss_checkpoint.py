@@ -36,7 +36,7 @@ def test_stacked_mount_checks_the_opened_path(tmp_path, monkeypatch, visible_id,
             return f"mnt_id:\t{visible_id}\n"
         assert path == Path("/proc/self/mountinfo")
         return ("41 1 0:1 / /oss\\040data rw - ext4 /dev/vda rw\n"
-                f"42 41 0:2 / /oss\\040data {vfs} - fuse.ossfs2 ossfs2 {superblock}\n")
+                f"42 41 0:2 / /oss\\040data {vfs} - fuse.objectfs objectfs {superblock}\n")
 
     monkeypatch.setattr(Path, "read_text", read_proc)
     if failure:
@@ -44,7 +44,7 @@ def test_stacked_mount_checks_the_opened_path(tmp_path, monkeypatch, visible_id,
             oss_checkpoint.require_oss_mount(tmp_path / "new")
     else:
         assert oss_checkpoint.require_oss_mount(tmp_path / "new") == {
-            "target": "/oss data", "fstype": "fuse.ossfs2",
+            "target": "/oss data", "fstype": "fuse.objectfs",
         }
 
 

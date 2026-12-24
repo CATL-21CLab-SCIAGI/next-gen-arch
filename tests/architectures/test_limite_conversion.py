@@ -23,7 +23,7 @@ from archlab.architectures.tilelang_attention import reference_simplicial
 @pytest.fixture
 def native():
     pytest.importorskip("transformers")
-    snapshot = Path(os.environ.get("LIMITE_BASE_MODEL", "/mnt/oss/models/limite-1b-base-cc612bafcd4a"))
+    snapshot = Path(os.environ.get("LIMITE_BASE_MODEL", ""))
     if not snapshot.exists():
         pytest.skip("verified publisher fixture unavailable")
     config_class, model_class = upstream_classes(snapshot)

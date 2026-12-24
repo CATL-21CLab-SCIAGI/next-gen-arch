@@ -1,3 +1,0 @@
-harnesses:
-  - label: base-native-bash
-    config: code_bash.yaml

@@ -125,7 +125,7 @@ def causal_conv(x, weight, act_channels):
 
 
 def _geometry(features: int) -> tuple[int, int]:
-    """Column tile VB and pipeline depth within B300 shared memory for E up to 32."""
+    """Column tile VB and pipeline depth within GPU shared memory for E up to 32."""
     if features <= 8:
         return 16, 2
     return 8, 1
@@ -1042,14 +1042,22 @@ def _prepare_delta_inputs(q, k, v, k2, q2, g, beta, doc_id=None):
             doc_reset[:, 1:] = doc_id[:, 1:] != doc_id[:, :-1]
             g = torch.where(doc_reset[:, :, None, None], g.new_full((), -104.0), g)
     pad = -length % CHUNK
+    is_comp = torch.compiler.is_compiling()
     if pad:
         q, k, v = (F.pad(t, (0, 0, 0, 0, 0, pad)).contiguous() for t in (q, k, v))
-        k2, q2, g = (_transpose12_contig_op(F.pad(t, (0, 0, 0, 0, 0, pad))) for t in (k2, q2, g))
-        beta = _transpose12_contig_op(F.pad(beta, (0, 0, 0, pad)))
+        k2, q2, g = (
+            (_transpose12_contig_op(F.pad(t, (0, 0, 0, 0, 0, pad))) if is_comp else F.pad(t, (0, 0, 0, 0, 0, pad)).transpose(1, 2).contiguous())
+            for t in (k2, q2, g)
+        )
+        beta_p = F.pad(beta, (0, 0, 0, pad))
+        beta = _transpose12_contig_op(beta_p) if is_comp else beta_p.transpose(1, 2).contiguous()
     else:
         q, k, v = (t.contiguous() for t in (q, k, v))
-        k2, q2, g = (_transpose12_contig_op(t) for t in (k2, q2, g))
-        beta = _transpose12_contig_op(beta)
+        k2, q2, g = (
+            (_transpose12_contig_op(t) if is_comp else t.transpose(1, 2).contiguous())
+            for t in (k2, q2, g)
+        )
+        beta = _transpose12_contig_op(beta) if is_comp else beta.transpose(1, 2).contiguous()
     tokens = length + pad
     chunks = tokens // CHUNK
     gc_chunks = g.reshape(batch, hk, chunks, CHUNK, features).cumsum(3)

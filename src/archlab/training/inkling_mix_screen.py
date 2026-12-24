@@ -130,7 +130,7 @@ def load_model(args, cfg, gpu):
     device = torch.device("cuda", gpu)
     torch.cuda.set_device(device)
     if torch.cuda.get_device_capability(device) != (10, 3):
-        raise ValueError("expected B300")
+        raise ValueError("unexpected GPU compute capability")
     parent = AutoConfig.from_pretrained(args.parent, local_files_only=True)
     del parent.quantization_config
     model, info = AutoModelForMultimodalLM.from_pretrained(

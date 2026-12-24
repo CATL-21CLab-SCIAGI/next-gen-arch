@@ -254,7 +254,7 @@ def _load_math_verify():
         overlay = os.environ.get("ARCHLAB_MATH_VERIFY_SITE")
         candidates = [Path(overlay)] if overlay else []
         candidates.append(
-            Path(__file__).resolve().parents[3] / ".runtime" / "limite-rl-20260929" / "site-packages"
+            Path(os.environ["ARCHLAB_MATH_VERIFY_SITE"]) if os.environ.get("ARCHLAB_MATH_VERIFY_SITE") else Path(".runtime/math-verify/site-packages")
         )
         site_dir = next((p for p in candidates if (p / "math_verify").is_dir()), None)
         if site_dir is None:

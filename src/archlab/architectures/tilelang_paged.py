@@ -263,7 +263,7 @@ def _tile_queries(short_window):
 
 
 _DECODE = dict(BN=64, stages=1)
-# Swept on B300 at Limite geometry (10/2 heads, D=128, W1=16): 128 rows on 8 warps (BQ=8) is 2.6x faster
+# Swept on GPU at Limite geometry (10/2 heads, D=128, W1=16): 128 rows on 8 warps (BQ=8) is 2.6x faster
 # than BQ=4 on 4 warps; 256 rows is no better.
 _TILE = dict(BN=64, stages=2)
 

@@ -1,3 +1,4 @@
+import os
 import sys
 from pathlib import Path
 
@@ -21,7 +22,7 @@ TRIADIC = LimiteAdapterConfig(variant="triadic", heads=5, feature_dim=4, attenti
 
 def _native():
     pytest.importorskip("transformers")
-    snapshot = Path("/mnt/oss/models/limite-1b-base-cc612bafcd4a")
+    snapshot = Path(os.environ.get("ARCHLAB_LIMITE_BASE_MODEL", "__missing__"))
     if not snapshot.exists():
         pytest.skip("verified native snapshot is not installed")
     config_cls, model_cls = upstream_classes(snapshot)
@@ -31,7 +32,7 @@ def _native():
 
 def test_native_geometry_and_shared_initialization():
     pytest.importorskip("transformers")
-    snapshot = Path("/mnt/oss/models/limite-1b-base-cc612bafcd4a")
+    snapshot = Path(os.environ.get("ARCHLAB_LIMITE_BASE_MODEL", "__missing__"))
     if not snapshot.exists():
         pytest.skip("verified native snapshot is not installed")
     config_cls, model_cls = upstream_classes(snapshot)

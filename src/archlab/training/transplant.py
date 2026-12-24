@@ -34,7 +34,7 @@ from torch import nn
 from torch.nn.parallel import DistributedDataParallel as DDP
 
 from archlab.architectures.limite import (
-    B300_BF16_PEAK,
+    DEFAULT_BF16_PEAK_FLOPS,
     HybridInferenceCache,
     compile_limite_blocks,
     distillation_head,
@@ -111,11 +111,11 @@ class TransplantConfig:
     eval_rollout_batch: int = 16
     save_checkpoint: bool = True
     stop_after_steps: int = 0  # >0 for quick MFU qualification probes
-    model_snapshot: str = "/mnt/oss/models/limite-1b-base-cc612bafcd4a"
-    teacher_snapshot: str = "/mnt/oss/models/limite-1b-base-cc612bafcd4a"
-    data_root: str = "/mnt/oss/experiments/limite-higher-order-20261101/data/rl142-verified-solutions-v1"
-    nas_campaign_root: str = "/mnt/nas/evergreen/arch/results/transplant/hybrid-20261112"
-    oss_checkpoint_root: str = "/mnt/oss/evergreen/arch/checkpoints/hybrid-transplant-20261112"
+    model_snapshot: str = ""
+    teacher_snapshot: str = ""
+    data_root: str = ""
+    nas_campaign_root: str = "results/transplant"
+    oss_checkpoint_root: str = "checkpoints/transplant"
     local_scratch_root: str = "/tmp/archlab-transplant"
 
 
@@ -131,9 +131,9 @@ def verify_oss_mount(target_path: str | Path) -> str:
             mnt, fstype = parts[1], parts[2]
             if (resolved == mnt or resolved.startswith(mnt.rstrip("/") + "/")) and len(mnt) >= len(best_mount):
                 best_mount, best_fs = mnt, fstype
-    if "ossfs" not in best_fs:
+    if not best_fs.startswith("fuse."):
         raise RuntimeError(
-            f"Refusing to write OSS artifact to {resolved}: mount={best_mount!r} fstype={best_fs!r} (expected fuse.ossfs*)"
+            f"Refusing to write OSS artifact to {resolved}: mount={best_mount!r} fstype={best_fs!r} (expected fuse.*)"
         )
     return f"{best_mount}:{best_fs}"
 
@@ -1047,7 +1047,7 @@ def run_transplant(cfg: TransplantConfig) -> dict:
 
         tokenizer = AutoTokenizer.from_pretrained(cfg.model_snapshot, trust_remote_code=True)
 
-    # 2. Load student & frozen teacher on B300
+    # 2. Load student & frozen teacher on GPU
     student = load_hybrid_limite(
         cfg.model_snapshot,
         cfg.topology,
@@ -1092,7 +1092,7 @@ def run_transplant(cfg: TransplantConfig) -> dict:
     param_delta = student_params - base_params
     timed_scope = (
         f"s2 steps > {cfg.warmup_measure_steps} "
-        "(NVIDIA B300 dense BF16 peak 2.25e15 FLOP/s/GPU)"
+        "(GPU dense BF16 peak 1.0e15 FLOP/s/GPU)"
     )
 
     plan = compute_equal_flop_plan(cfg, student, world_size)
@@ -1104,7 +1104,7 @@ def run_transplant(cfg: TransplantConfig) -> dict:
                     "run_id": cfg.run_id,
                     "host": socket.gethostname(),
                     "world_size": world_size,
-                    "hardware": "NVIDIA B300",
+                    "hardware": "GPU",
                     "topology": cfg.topology,
                     "precision": cfg.precision,
                     "stage_mode": cfg.stage_mode,
@@ -1228,7 +1228,7 @@ def run_transplant(cfg: TransplantConfig) -> dict:
 
                     step_flops = plan["flops_per_step"]["s1"]
                     total_executed_flops += step_flops
-                    step_mfu = step_flops / (dt * world_size * B300_BF16_PEAK)
+                    step_mfu = step_flops / (dt * world_size * DEFAULT_BF16_PEAK_FLOPS)
                     if step >= cfg.warmup_measure_steps:
                         s1_measured_flops += step_flops
                         s1_measured_sec += dt
@@ -1257,7 +1257,7 @@ def run_transplant(cfg: TransplantConfig) -> dict:
             "steps": s1_steps,
             "final_latent_nmse": last_s1_loss,
             "training_mfu": (
-                s1_measured_flops / (s1_measured_sec * world_size * B300_BF16_PEAK)
+                s1_measured_flops / (s1_measured_sec * world_size * DEFAULT_BF16_PEAK_FLOPS)
                 if s1_measured_sec > 0
                 else None
             ),
@@ -1354,7 +1354,7 @@ def run_transplant(cfg: TransplantConfig) -> dict:
 
         step_flops = plan["flops_per_step"]["s2"]
         total_executed_flops += step_flops
-        step_mfu = step_flops / (dt * world_size * B300_BF16_PEAK)
+        step_mfu = step_flops / (dt * world_size * DEFAULT_BF16_PEAK_FLOPS)
         if step >= cfg.warmup_measure_steps:
             s2_measured_flops += step_flops
             s2_measured_sec += dt
@@ -1391,7 +1391,7 @@ def run_transplant(cfg: TransplantConfig) -> dict:
         "final_train_ce": last_ce,
         "final_train_kl": last_kl,
         "training_mfu": (
-            s2_measured_flops / (s2_measured_sec * world_size * B300_BF16_PEAK)
+            s2_measured_flops / (s2_measured_sec * world_size * DEFAULT_BF16_PEAK_FLOPS)
             if s2_measured_sec > 0
             else None
         ),
@@ -1534,7 +1534,7 @@ def run_transplant(cfg: TransplantConfig) -> dict:
         stage_summaries["s3"] = {
             "steps": s3_steps,
             "effective_mfu": (
-                s3_measured_flops / (s3_measured_sec * world_size * B300_BF16_PEAK)
+                s3_measured_flops / (s3_measured_sec * world_size * DEFAULT_BF16_PEAK_FLOPS)
                 if s3_measured_sec > 0
                 else None
             ),
@@ -1562,20 +1562,20 @@ def run_transplant(cfg: TransplantConfig) -> dict:
     )
 
     training_mfu = (
-        measured_flops / (measured_seconds * world_size * B300_BF16_PEAK)
+        measured_flops / (measured_seconds * world_size * DEFAULT_BF16_PEAK_FLOPS)
         if measured_seconds > 0
         else 0.0
     )
     overall_seconds = time.perf_counter() - run_wall_start
-    overall_mfu = total_executed_flops / (overall_seconds * world_size * B300_BF16_PEAK)
+    overall_mfu = total_executed_flops / (overall_seconds * world_size * DEFAULT_BF16_PEAK_FLOPS)
 
     summary = {
         "format": "archlab-hybrid-transplant-run-v1",
         "run_id": cfg.run_id,
         "host": socket.gethostname(),
-        "hardware": "NVIDIA B300",
+        "hardware": "GPU",
         "world_size": world_size,
-        "dense_bf16_peak_per_gpu": B300_BF16_PEAK,
+        "dense_bf16_peak_per_gpu": DEFAULT_BF16_PEAK_FLOPS,
         "config": asdict(cfg),
         "architecture": hybrid_metadata(student),
         "base_params": base_params,
@@ -1736,10 +1736,10 @@ def run_node_queue(
     campaign_root: Path,
     *,
     compile_backend: str = "",
-    tilelang_site: str = "/mnt/nas/evergreen/arch/.runtime/limite-tilelang-20260930/site-packages",
+    tilelang_site: str = "",
 ) -> None:
-    """Detached node-local queue runner executing all assigned runs sequentially on 8xB300."""
-    verify_oss_mount("/mnt/oss/evergreen/arch/checkpoints")
+    """Detached node-local queue runner executing all assigned runs sequentially on GPUs."""
+    verify_oss_mount(os.environ.get("ARCHLAB_CHECKPOINT_ROOT", "checkpoints"))
     local_snap = stage_local_snapshot(
         campaign_root,
         Path(f"/tmp/archlab-frozen-node{node_idx}"),
@@ -1762,7 +1762,7 @@ def run_node_queue(
             "TRITON_PTXAS_BLACKWELL_PATH": "/usr/local/cuda/bin/ptxas",
             "CPATH": "/usr/local/cuda/include",
             "TILELANG_CACHE_DIR": f"/tmp/archlab-tilelang-cache-node{node_idx}",
-            "ARCHLAB_MATH_VERIFY_SITE": "/mnt/nas/evergreen/arch/.runtime/limite-rl-20260929/site-packages",
+            "ARCHLAB_MATH_VERIFY_SITE": os.environ.get("ARCHLAB_MATH_VERIFY_SITE", ""),
             "PYTHONPATH": f"{tilelang_site}:{local_snap / 'src'}",
         }
     )
@@ -1858,7 +1858,7 @@ def parse_cli(argv: list[str] | None = None) -> tuple[TransplantConfig, argparse
     parser.add_argument(
         "--campaign-root",
         type=str,
-        default="/mnt/nas/evergreen/arch/results/transplant/nvfp4-smart-20261116",
+        default=os.environ.get("ARCHLAB_OUTPUT_DIR", "results/transplant"),
     )
     parser.add_argument("--compile-backend-override", type=str, default="")
     parser.add_argument("--list-topologies", action="store_true")

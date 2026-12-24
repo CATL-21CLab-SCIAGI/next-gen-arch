@@ -1,5 +1,6 @@
 """Exact weights, precision, and native computation at the package boundary."""
 import json
+import os
 from copy import deepcopy
 from pathlib import Path
 
@@ -19,7 +20,7 @@ from archlab.architectures.limite_conversion import (
 from archlab.artifacts import atomic_write_json, sha256_file
 from archlab.training import limite
 
-SNAPSHOT = Path("/mnt/oss/models/limite-1b-base-cc612bafcd4a")
+SNAPSHOT = Path(os.environ.get("ARCHLAB_LIMITE_BASE_MODEL", "__missing__"))
 
 
 @pytest.fixture
@@ -143,7 +144,7 @@ def test_export_records_requested_backbone_attention_without_loading_it(tmp_path
     LimiteAdapterConfig(variant="triadic", heads=1, feature_dim=4, attention_backend="reference"),
 ])
 def test_fresh_delta_insertion_export_starts_at_publisher_with_teacher_template(tmp_path, native, adapter):
-    template = Path("/mnt/oss/models/limite-1b-violetto-4cf321846e47")
+    template = Path(os.environ.get("ARCHLAB_LIMITE_VIOLETTO_MODEL", "__missing__"))
     if not template.exists():
         pytest.skip("verified teacher publisher unavailable")
     ids = torch.tensor([[1, 4, 8, 5, 2], [1, 3, 9, 6, 2]])
@@ -228,7 +229,7 @@ def test_fresh_insertion_export_records_its_training_scope(tmp_path, native, mon
 def test_trained_insertion_export_changes_only_preludes_and_keeps_parent_assets(tmp_path, native):
     from safetensors.torch import save_model
 
-    template = Path("/mnt/oss/models/limite-1b-violetto-4cf321846e47")
+    template = Path(os.environ.get("ARCHLAB_LIMITE_VIOLETTO_MODEL", "__missing__"))
     if not template.exists():
         pytest.skip("verified teacher publisher unavailable")
     parent = tmp_path / "parent"

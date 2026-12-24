@@ -331,7 +331,7 @@ def test_package_fsdp_training_restart():
                     temperature=config.actor_rollout_ref.rollout.temperature,
                     runtime={name: version(name) for name in ("torch", "transformers", "vllm", "flash-attn-4")},
                     cuda=torch.version.cuda, device_capability=list(torch.cuda.get_device_capability()),
-                    effective_hardware="NVIDIA B300", reported_hardware=torch.cuda.get_device_name(),
+                    effective_hardware="GPU", reported_hardware=torch.cuda.get_device_name(),
                     container_identity=os.environ["ARCHLAB_CONTAINER_IDENTITY"],
                     benchmark_sha256=sha256_file(Path(__file__)),
                 )

@@ -55,8 +55,8 @@ from archlab.evaluation.inkling_verifiers import (
     verify_visual_arc_grid,
 )
 
-DEFAULT_RLVR_DIR = Path("/mnt/oss/evergreen/arch/datasets/inkling-2-mini-math-mm-tools-rlvr-v1")
-DEFAULT_EVAL_DATA_DIR = Path("/mnt/oss/eval_data/hf_datasets")
+DEFAULT_RLVR_DIR = Path(os.environ.get("ARCHLAB_RLVR_DIR", "data/rlvr"))
+DEFAULT_EVAL_DATA_DIR = Path(os.environ.get("ARCHLAB_EVAL_DATA_DIR", "data/eval"))
 WORKPLACE_PANEL = "workplace_27tool_eval"
 FORMAL_PANELS = ("formal_papers_v2_anchor_eval", "formal_papers_expanded_eval", "formal_papers_hard_eval")
 BUDGET_GRID = (256, 512, 1024, 1536, 2048, 3072, 4096, 6144, 8192, 12288, 16384)

@@ -2,6 +2,7 @@
 
 import copy
 import json
+import os
 import sys
 from pathlib import Path
 from types import MethodType
@@ -21,7 +22,7 @@ from archlab.architectures.limite_conversion import (
 @pytest.fixture
 def native_pair():
     pytest.importorskip("transformers")
-    snapshot = Path("/mnt/oss/models/limite-1b-base-cc612bafcd4a")
+    snapshot = Path(os.environ.get("ARCHLAB_LIMITE_BASE_MODEL", "__missing__"))
     if not snapshot.exists():
         pytest.skip("verified native snapshot is not installed")
     config_class, model_class = upstream_classes(snapshot)

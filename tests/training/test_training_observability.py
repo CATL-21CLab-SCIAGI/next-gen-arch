@@ -150,7 +150,7 @@ def test_variable_length_flops_uses_native_geometry():
         baseline_flops(config, 17, "adapter", preludes=False)
 
 
-def test_upstream_mfu_dispatch_uses_explicit_b300_peak(monkeypatch):
+def test_upstream_mfu_dispatch_uses_explicit_peak(monkeypatch):
     import sys
 
     from tests.architectures.test_limite_performance import native_config
@@ -170,10 +170,10 @@ def test_upstream_mfu_dispatch_uses_explicit_b300_peak(monkeypatch):
     register_flops()
     config = native_config()
     config.model_type, config.adapter, config.trainable_mode = "archlab_limite", {"variant": "normal"}, "full"
-    monkeypatch.setenv("VERL_MFU_DEVICE_NAME", "B300")
+    monkeypatch.setenv("VERL_MFU_DEVICE_NAME", "H100")
     achieved, peak = namespace["FlopsCounter"](config).estimate_flops([17, 40], 2.)
     assert achieved == estimate_limite_flops(config, 57, [17, 40], 2.)
-    assert peak == 2250
+    assert peak == 989.0
 
 
 def test_upstream_metric_extension_routes_to_existing_logger_and_rejects_overwrite():

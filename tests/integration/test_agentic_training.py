@@ -613,7 +613,7 @@ def test_vllm_tiny_worker_parity(tmp_path):
         pytest.skip("set ARCHLAB_RUN_DISTRIBUTED=1 on a free qualification GPU")
     from archlab.training.limite import export_model
 
-    snapshot = Path(os.getenv("ARCHLAB_LIMITE_PUBLISHER", "/mnt/oss/models/limite-1b-base-cc612bafcd4a"))
+    snapshot = Path(os.getenv("ARCHLAB_LIMITE_PUBLISHER", ""))
     source = _tiny_policy(snapshot)
     root = tmp_path / "tiny-export"
     export_model(source, snapshot, root)

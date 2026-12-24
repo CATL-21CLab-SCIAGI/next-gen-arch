@@ -981,7 +981,7 @@ class _JointAttention(torch.autograd.Function):
         return *grads, None, None, None, None, None, None, None
 
 
-# --- Fast BF16 Flash-GQA + tcgen05 Blackwell SM103 + Relative Logits + Attention Sinks ---
+# --- Fast BF16 Flash-GQA + tcgen05 Blackwell block-scaled + Relative Logits + Attention Sinks ---
 
 
 def _use_tcgen05_gqa(q: torch.Tensor, n: int, d: int) -> int:
@@ -2434,7 +2434,7 @@ def _tl_ink2_decode_split_k(
 
 
 def _decode_row_tile(rows: int) -> tuple[int, int]:
-    """Select power-of-two warp-aligned rows (`M_ROWS`, 16/warp) and threads for SM103 decode."""
+    """Select power-of-two warp-aligned rows (`M_ROWS`, 16/warp) and threads for block-scaled decode."""
     warps = 1 << max(((rows + 15) // 16) - 1, 0).bit_length()
     return 16 * warps, 32 * warps
 
@@ -2531,7 +2531,7 @@ def inkling2_decode_attention(
     include_sink: bool = True,
     return_lse_partials: bool = False,
 ):
-    """Split-KV & token-batched Inkling-2 decode attention (TileLang SM103/CUDA with PyTorch fallback)."""
+    """Split-KV & token-batched Inkling-2 decode attention (TileLang block-scaled/CUDA with PyTorch fallback)."""
     b, tq, hq, d = q.shape
     hk = k_cache.shape[2]
     kv_cap = k_cache.shape[1]

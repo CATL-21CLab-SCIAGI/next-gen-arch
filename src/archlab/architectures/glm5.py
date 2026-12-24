@@ -5,7 +5,7 @@ Combines:
   - Shared Cross-Layer / Cross-Loop DeepSeek Sparse Attention (`NativeSparseConversion` + `PooledSparseIndexer`)
   - Manifold-Constrained Hyper-Connections (`ManifoldHyperConnection` Sinkhorn stream mixing)
   - Fused `GlmLoopResidualGate` across looped core passes (`tl_glm_loop_gate_blend`)
-  - Fine-grained routed + shared `SparseMoeBlock` (SM103 NVFP4 / MXFP8 / BF16)
+  - Fine-grained routed + shared `SparseMoeBlock` (block-scaled NVFP4 / MXFP8 / BF16)
   - Multi-Token Prediction (MTP) auxiliary next-next-token prediction head (`num_nextn_predict_layers`).
 """
 
@@ -93,7 +93,7 @@ class Glm5LoopConfig:
             shared_indexer_group_size=4,
             num_nextn_predict_layers=1,
         ),
-        # Official /mnt/oss/models/GLM-4.7-Flash/config.json text geometry + DSA/mHC options.
+        # Reference GLM-4.7-Flash text geometry + DSA/mHC options.
         "glm5-4.7-flash": dict(
             vocab_size=154880,
             unpadded_vocab_size=154820,

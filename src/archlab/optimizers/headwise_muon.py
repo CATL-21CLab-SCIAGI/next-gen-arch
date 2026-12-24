@@ -51,7 +51,7 @@ def orthogonalized_direction(gradient: torch.Tensor, *, ns_dtype: str = "fp32") 
     """Eight fast Newton-Schulz steps and two stabilization steps per matrix.
 
     ``ns_dtype="bf16"`` executes the 8 fast Newton-Schulz steps in BFloat16 Tensor Cores
-    before running the final 2 stabilization steps in FP32, giving a major speedup on SM103
+    before running the final 2 stabilization steps in FP32, giving a major speedup on block-scaled
     while preserving FP32 output contract.
     """
     if gradient.ndim < 2 or gradient.dtype != torch.float32:

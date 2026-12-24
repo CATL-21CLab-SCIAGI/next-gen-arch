@@ -1,4 +1,4 @@
-# Publication boundary: new top-level workspaces are local unless admitted here.
+# Publication boundary: programs only; docs, configs, data, and site files stay local.
 /*
 !/.github/
 !/.gitignore
@@ -6,18 +6,41 @@
 !/third_party/
 /third_party/*
 !/third_party/verl/
-!/AGENTS.md
-!/CITATION.cff
 !/LICENSE
 !/README.md
 !/pyproject.toml
 !/src/
 !/tests/
-!/recipes/
 !/scripts/
-!/docs/
 
-# Python, build, editor and experiment output (also inside admitted directories).
+# Excluded non-program surfaces inside admitted directories.
+/.github/workflows/pages.yml
+/.github/ISSUE_TEMPLATE/
+/.github/PULL_REQUEST_TEMPLATE.md
+*.md
+!/README.md
+*.yaml
+*.yml
+!/.github/workflows/ci.yml
+*.csv
+*.json
+*.patch
+*.png
+*.jpg
+*.jpeg
+*.svg
+*.txt
+*.html
+*.css
+*.mjs
+/scripts/stage_*.py
+/scripts/run_*.sh
+/scripts/patches/
+/src/archlab/training/dlc_jobs.py
+/tests/training/test_dlc_jobs.py
+/tests/site/
+
+# Python, build, editor, runtime outputs, and secrets.
 .DS_Store
 *.egg-info/
 *.py[cod]
@@ -52,34 +75,9 @@ mlruns/
 *.npz
 *.pickle
 *.pkl
-
-# Secrets and local overrides. Never use force-add for runtime receipts.
 .env
 .env.*
 !.env.example
 *.pem
 *.key
 *.p12
-
-# Reviewed exclusions from the previous public tree; originals remain local.
-/docs/DEEPSEEK_V41_DEBUG_20260922.md
-/docs/DEEPSEEK_V41_LAUNCH_AUDIT.md
-/docs/DEEPSEEK_V41_RESIDENT_QUALIFICATION.md
-/docs/DEEPSEEK_V41_RL_CACHE_STATUS.md
-/docs/DEEPSEEK_V41_RL_SHARED_RESTART.md
-/docs/DEEPSEEK_V41_SCRATCH_SOURCE.json
-/docs/REPO_CLEANUP_20260922.md
-/docs/REPO_CLEANUP_20260923.md
-/docs/recorded-results/campaign-status-2026-08-24.json
-/docs/recorded-results/deepseek-v41-math-preparation-20260910-v1.json
-/docs/recorded-results/deepseek-v41-math-recovery-20260910-v3.json
-/docs/recorded-results/deepseek-v41-math-recovery-20260910-v4.json
-/docs/recorded-results/pretrained-capability-data-20260907-v1/manifest.json
-/docs/recorded-results/pretrained-capability-pilot-step200-20260907-v2/contract.json
-/docs/recorded-results/pretrained-capability-pilot-step200-20260907-v2/qualification.json
-/docs/recorded-results/pretrained-simplicial-dsw-samples-step200-20260907-v1/SAMPLES.md
-/docs/recorded-results/pretrained-simplicial-dsw-samples-step200-20260907-v1/qualification.json
-/docs/recorded-results/pretrained-simplicial-dsw-samples-step200-20260907-v1/samples.json
-/docs/recorded-results/pretrained-simplicial-fineweb-20260907-v1-launch.json
-/docs/recorded-results/pretrained-simplicial-nonzero-fineweb-20260907-v1-launch.json
-/docs/recorded-results/pretrained-simplicial-resume90-20260907-v1-launch.json

@@ -1,4 +1,4 @@
-"""Audit a Git tree for publication without reading ignored workspace artifacts."""
+"""Audit a Git tree for programs-only publication without reading ignored workspace artifacts."""
 
 from __future__ import annotations
 
@@ -9,21 +9,25 @@ import re
 import subprocess
 from pathlib import Path, PurePosixPath
 
-ROOTS = frozenset({".github", "src", "tests", "recipes", "scripts", "docs"})
+ROOTS = frozenset({".github", "src", "tests", "scripts"})
 ROOT_FILES = frozenset({
-    ".gitignore", ".gitmodules", "AGENTS.md", "CITATION.cff",
-    "LICENSE", "README.md", "pyproject.toml",
+    ".gitignore", ".gitmodules", "LICENSE", "README.md", "pyproject.toml",
 })
+ALLOWED_YAML = frozenset({".github/workflows/ci.yml"})
+ALLOWED_MD = frozenset({"README.md"})
 REGISTERED_SUBMODULES = {
     "third_party/verl": ("verl", "https://github.com/XiaomiMiMo/verl.git"),
 }
 FORBIDDEN_PARTS = frozenset({
     ".runtime", "results", "result", ".git", ".aws", ".ssh", ".agents", ".codex",
     "__pycache__", ".venv", "node_modules", "checkpoints", "mlruns", "wandb",
+    "docs", "recipes", "prompts", "patches",
 })
 FORBIDDEN_SUFFIXES = (
     ".pt", ".pth", ".ckpt", ".safetensors", ".bin", ".idx", ".parquet", ".arrow",
     ".jsonl", ".jsonl.gz", ".log", ".pem", ".key", ".p12", ".pickle", ".pkl",
+    ".csv", ".json", ".patch", ".png", ".jpg", ".jpeg", ".svg", ".txt",
+    ".html", ".css", ".mjs",
 )
 SECRET_MARKERS = {
     "private_key": re.compile(rb"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"),
@@ -32,16 +36,66 @@ SECRET_MARKERS = {
     "credential_url": re.compile(rb"https?://[^\s/:@]+:[^\s/@]+@"),
     "private_registry": re.compile(rb"[a-z0-9-]+-registry-vpc\.[a-z0-9.-]+"),
 }
+# Construct disclosure patterns from fragments so this audit module does not self-match.
+DISCLOSURE_MARKERS = {
+    "internal_path": re.compile(
+        "|".join((
+            r"/" + "mnt/" + "oss",
+            r"/" + "mnt/" + "nas",
+            "ever" + "green/" + "arch",
+            "Ever" + "greenTree",
+            "xie" + "zheng",
+            "jes" + "ton",
+            "evergreen" + "cqfu",
+            "luxinya" + "yaya",
+            "storage-" + r"layout\.json",
+            "oss" + "fs",
+        )).encode(),
+        re.I,
+    ),
+    "infra_identifier": re.compile(
+        "|".join((
+            "dlc-" + "fcq",
+            "dsw-" + "evergreen",
+            "zw_" + "B300",
+            "ali" + "yun",
+            "pai-" + "dlc",
+            r"192\.168\.",
+            r"22\.0\.",
+        )).encode(),
+        re.I,
+    ),
+    "hardware_spec": re.compile(
+        "|".join((
+            r"\bB" + r"300\b",
+            r"\bGB" + r"300\b",
+            r"\bL20" + r"D\b",
+            r"\bSM" + r"103\b",
+            r"275" + r"040",
+            r"275," + r"040",
+            r"2\.25" + r"e15",
+        )).encode(),
+        re.I,
+    ),
+}
+AUDIT_SELF_PATHS = frozenset({
+    "src/archlab/evaluation/publication_audit.py",
+    "tests/evaluation/test_publication_audit.py",
+})
 
 
 def inspect_blob(path: str, mode: str, content: bytes) -> list[str]:
-    """Return reason names only; never echo suspected credentials."""
+    """Return reason names only; never echo suspected credentials or disclosures."""
     parts = PurePosixPath(path).parts
     reasons = []
     if not parts or (parts[0] not in ROOTS and path not in ROOT_FILES):
         reasons.append("unapproved_root")
     if any(part in FORBIDDEN_PARTS for part in parts):
         reasons.append("workspace_artifact")
+    if path.endswith(".md") and path not in ALLOWED_MD:
+        reasons.append("disallowed_doc")
+    if path.endswith((".yaml", ".yml")) and path not in ALLOWED_YAML:
+        reasons.append("disallowed_config")
     if path.endswith(FORBIDDEN_SUFFIXES) or (parts[-1].startswith(".env") and parts[-1] != ".env.example"):
         reasons.append("data_or_secret_file")
     if mode not in {"100644", "100755"}:
@@ -51,6 +105,10 @@ def inspect_blob(path: str, mode: str, content: bytes) -> list[str]:
     for name, marker in SECRET_MARKERS.items():
         if marker.search(content):
             reasons.append(name)
+    if path not in AUDIT_SELF_PATHS:
+        for name, marker in DISCLOSURE_MARKERS.items():
+            if marker.search(content):
+                reasons.append(name)
     return reasons
 
 

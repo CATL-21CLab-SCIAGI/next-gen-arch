@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import importlib
 import json
+import os
 import sys
 import time
 import types
@@ -35,7 +36,7 @@ from archlab.architectures.tilelang_quant import (
     tl_xsa_gate,
 )
 
-B300_BF16_PEAK = 2.25e15
+DEFAULT_BF16_PEAK_FLOPS = float(os.environ.get("ARCHLAB_PEAK_BF16_FLOPS", "1.0e15"))
 LIMITE_REVISION = "cc612bafcd4acd8445936201694c8c41aea8e479"
 TILELANG_REQUIRED_VERSION = "0.1.15"
 
@@ -2306,9 +2307,9 @@ class BaselineFlops:
         return self.per_token
 
     def mfu(
-        self, tokens: int, seconds: float, world_size: int, peak: float = B300_BF16_PEAK
+        self, tokens: int, seconds: float, world_size: int, peak: float = DEFAULT_BF16_PEAK_FLOPS
     ) -> float:
-        """Whole-step useful MFU against dense BF16 B300 peak per GPU."""
+        """Whole-step useful MFU against dense BF16 reference peak per GPU."""
         if tokens < 0 or seconds <= 0 or world_size < 1 or peak <= 0:
             raise ValueError("invalid MFU measurement")
         return tokens * self.per_token / (seconds * world_size * peak)

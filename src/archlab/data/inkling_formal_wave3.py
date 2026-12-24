@@ -28,11 +28,11 @@ from archlab.data.inkling_posttrain_data import build_generation_prompt
 from archlab.evaluation.inkling_verifiers import resolve_lean_runtime
 from archlab.evaluation.lean_reward import STANDARD_AXIOMS, observe_prefix, verify_action
 
-DEFAULT_OUT_DIR = Path("/mnt/oss/evergreen/arch/datasets/inkling-2-mini-formal-papers-rlvr-v2")
-V1_OUT_DIR = Path("/mnt/oss/evergreen/arch/datasets/inkling-2-mini-formal-papers-rlvr-v1")
-V2_DIR = Path("/mnt/oss/evergreen/arch/datasets/inkling-mini-visual-formal-actions-v2")
-RLVR2_DIR = Path("/mnt/oss/evergreen/arch/datasets/inkling-2-mini-math-mm-tools-rlvr-v2")
-TOKENIZER_DIR = Path("/mnt/oss/models/Inkling-2-Mini")
+DEFAULT_OUT_DIR = Path(os.environ.get("ARCHLAB_FORMAL_V2_DIR", "data/formal-v2"))
+V1_OUT_DIR = Path(os.environ.get("ARCHLAB_FORMAL_V1_DIR", "data/formal-v1"))
+V2_DIR = Path(os.environ.get("ARCHLAB_VISUAL_FORMAL_DIR", "data/visual-formal-v2"))
+RLVR2_DIR = Path(os.environ.get("ARCHLAB_RLVR_V2_DIR", "data/rlvr-v2"))
+TOKENIZER_DIR = Path(os.environ.get("ARCHLAB_TOKENIZER_PATH", ""))
 LOCAL_SOURCES = Path("/tmp/archlab-formal-sources")
 
 REPLAY_CAPS = {
@@ -66,11 +66,11 @@ def _verify_oss_mount(out_dir: Path) -> None:
     resolved = str(out_dir.resolve())
     for ln in Path("/proc/mounts").read_text(encoding="utf-8").splitlines():
         parts = ln.split()
-        if len(parts) >= 3 and parts[1].startswith("/mnt/oss") and "ossfs" in parts[2]:
+        if len(parts) >= 3 and parts[2].startswith("fuse."):
             mnt = parts[1].rstrip("/")
             if resolved == mnt or resolved.startswith(mnt + "/"):
                 return
-    raise RuntimeError(f"Refusing to write dataset without actual ossfs mount for {out_dir}")
+    raise RuntimeError(f"Refusing to write dataset without active object-store FUSE mount for {out_dir}")
 
 
 def _verify_source_anchor(fam: str, lean_text: str, anchor: str, tokens: list[str]) -> tuple[int, list[str]]:

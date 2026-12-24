@@ -166,7 +166,7 @@ def check_runtime(experiment, config):
         raise ValueError("record ARCHLAB_CONTAINER_IDENTITY from the actual allocation before launch")
     return dict(python=sys.version, packages=packages, cuda=torch.version.cuda,
                 nccl=torch.cuda.nccl.version(), container=image,
-                gpus=gpus, hardware="NVIDIA B300", reported_names=[
+                gpus=gpus, hardware=os.environ.get("ARCHLAB_HARDWARE_NAME", "GPU"), reported_names=[
                     torch.cuda.get_device_name(index) for index in range(gpus)])
 
 

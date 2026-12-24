@@ -7,6 +7,7 @@ import gc
 import html
 import json
 import math
+import os
 import statistics
 import subprocess
 import time
@@ -22,25 +23,25 @@ from archlab.architectures.inkling2 import (
     load_inkling2_checkpoint,
 )
 from archlab.architectures.inkling2_decode import DecodeScheduleConfig, Inkling2DecodeEngine
-from archlab.architectures.limite import B300_BF16_PEAK, distillation_head
+from archlab.architectures.limite import DEFAULT_BF16_PEAK_FLOPS, distillation_head
 from archlab.data.windows import compute_doc_ids, open_windows
 
-DEFAULT_DATA = "/mnt/data/trainnova-walter/ssm/data/ssm-dolma3-gpt2-3180m-20261108-v1/encoded-a1/manifest-final.json"
-DEFAULT_CHECKPOINT = "/mnt/oss/models/Inkling-2-Mini"
-DEFAULT_OUTPUT = "/mnt/nas/evergreen/arch/results/inkling2-async-attention-20261213"
+DEFAULT_DATA = ""
+DEFAULT_CHECKPOINT = os.environ.get("ARCHLAB_MODEL_PATH", "")
+DEFAULT_OUTPUT = os.environ.get("ARCHLAB_OUTPUT_DIR", "results/async-attention")
 
 
 def _gpu_hardware_info() -> dict[str, object]:
     if not torch.cuda.is_available():
-        return {"hardware_gpu": "CPU", "nvml_name": "CPU", "b300_bf16_peak_flops": B300_BF16_PEAK}
+        return {"hardware_gpu": "CPU", "nvml_name": "CPU", "peak_bf16_flops": DEFAULT_BF16_PEAK_FLOPS}
     nvml_name = torch.cuda.get_device_name(0)
     props = torch.cuda.get_device_properties(0)
     return {
-        "hardware_gpu": "NVIDIA B300",
+        "hardware_gpu": "GPU",
         "nvml_name": nvml_name,
         "sm_count": int(props.multi_processor_count),
         "total_vram_gib": round(float(props.total_memory) / (1024**3), 2),
-        "b300_bf16_peak_flops": B300_BF16_PEAK,
+        "peak_bf16_flops": DEFAULT_BF16_PEAK_FLOPS,
     }
 
 
@@ -229,11 +230,11 @@ def _run_one_training_arm(
     measured_tokens = len(step_times) * tokens_per_step
     tok_per_s = float(measured_tokens) / max(1e-9, total_dt)
     flops_per_tok = float(inkling2_model_flops(model.config, seq_len, backward=True))
-    mfu = (float(measured_tokens) * flops_per_tok) / (max(1e-9, total_dt) * B300_BF16_PEAK)
+    mfu = (float(measured_tokens) * flops_per_tok) / (max(1e-9, total_dt) * DEFAULT_BF16_PEAK_FLOPS)
     meta = inkling2_metadata(model)
     print(
         f"[train] {name}: val_ce={float(final_val_ce):.4f} tok/s={tok_per_s:.0f} "
-        f"b300_mfu={100.0 * mfu:.2f}% param_delta={meta['param_delta']}",
+        f"step_mfu={100.0 * mfu:.2f}% param_delta={meta['param_delta']}",
         flush=True,
     )
     del opt
@@ -253,7 +254,7 @@ def _run_one_training_arm(
         "median_step_sec": float(statistics.median(step_times)) if step_times else 0.0,
         "tok_per_s": tok_per_s,
         "useful_flops_per_token": flops_per_tok,
-        "b300_mfu": mfu,
+        "step_mfu": mfu,
         "timed_scope": (
             f"steps {warmup_steps}..{steps - 1} steady-state fwd+bwd+opt ({len(step_times)} steps, "
             f"{tokens_per_step} tok/step, excluding warmup & val eval)"
@@ -947,7 +948,7 @@ def build_report(args: argparse.Namespace) -> dict[str, object]:
     md_lines = [
         "# Inkling-2 Async Attention (`arXiv:2612.13771`) Evaluation Report",
         "",
-        f"- Hardware target: **NVIDIA B300** (dense BF16 peak `2.25e15` FLOP/s/GPU; NVML string `{leaderboard['hardware'].get('nvml_name')}`)",
+        f"- Hardware target: **GPU** (dense BF16 reference peak (`ARCHLAB_PEAK_BF16_FLOPS`); NVML string `{leaderboard['hardware'].get('nvml_name')}`)",
         "- Parameter invariance: `param_delta = 0`, `ffn_param_delta = 0`, `compensation_parameters = 0`",
     ]
     if tr:
@@ -959,19 +960,19 @@ def build_report(args: argparse.Namespace) -> dict[str, object]:
                 "",
                 f"## Matched Training & CPT Recovery ({d_label})",
                 "",
-                "| Run | Attn Variant | Shift `(n,m)` | Async Layers | Init Val CE | Final Val CE | Tok/s | B300 MFU | Timed Scope |",
+                "| Run | Attn Variant | Shift `(n,m)` | Async Layers | Init Val CE | Final Val CE | Tok/s | MFU | Timed Scope |",
                 "|---|---|---:|---|---:|---:|---:|---:|---|",
             ]
         )
         for r in tr.get("training_runs", []):
             md_lines.append(
                 f"| `{r['name']}` | `{r['attn_variant']}` | `({r['async_token_shift']},{r['async_layer_shift']})` | `{r['async_layers']}` "
-                f"| {r['init_val_ce']:.4f} | {r['final_val_ce']:.4f} | {r['tok_per_s']:.0f} | {100.0 * r['b300_mfu']:.2f}% | {r['timed_scope']} |"
+                f"| {r['init_val_ce']:.4f} | {r['final_val_ce']:.4f} | {r['tok_per_s']:.0f} | {100.0 * r['step_mfu']:.2f}% | {r['timed_scope']} |"
             )
         for r in tr.get("cpt_runs", []):
             md_lines.append(
                 f"| `{r['name']}` | `{r['attn_variant']}` | `({r['async_token_shift']},{r['async_layer_shift']})` | `{r['async_layers']}` "
-                f"| {r['init_val_ce']:.4f} | {r['final_val_ce']:.4f} | {r['tok_per_s']:.0f} | {100.0 * r['b300_mfu']:.2f}% | {r['timed_scope']} |"
+                f"| {r['init_val_ce']:.4f} | {r['final_val_ce']:.4f} | {r['tok_per_s']:.0f} | {100.0 * r['step_mfu']:.2f}% | {r['timed_scope']} |"
             )
         md_lines.extend(
             [
@@ -1106,10 +1107,10 @@ def build_report(args: argparse.Namespace) -> dict[str, object]:
         d_path = str(tr.get("data_manifest", ""))
         d_label = "Dolma3" if "dolma3" in d_path.lower() else (Path(d_path).name or "dataset")
         ce_bars = [
-            (r["name"], float(r["final_val_ce"]), f"CE {r['final_val_ce']:.4f} | MFU {100 * r['b300_mfu']:.2f}%", "#38bdf8" if r["name"] == "normal" else "#10b981")
+            (r["name"], float(r["final_val_ce"]), f"CE {r['final_val_ce']:.4f} | MFU {100 * r['step_mfu']:.2f}%", "#38bdf8" if r["name"] == "normal" else "#10b981")
             for r in tr.get("training_runs", []) + tr.get("cpt_runs", [])
         ]
-        charts_html.append(_svg_bar_chart("Training & CPT Final Validation CE + B300 MFU", f"{d_label} ({tr.get('train_preset')}, seq={tr.get('seq_len')})", ce_bars))
+        charts_html.append(_svg_bar_chart("Training & CPT Final Validation CE + MFU", f"{d_label} ({tr.get('train_preset')}, seq={tr.get('seq_len')})", ce_bars))
         sens_bars = [
             (s["target"], max(0.0, float(s["delta_ce"])), f"delta CE {s['delta_ce']:+.4f} (CE {s['val_ce']:.4f})", "#ef4444" if float(s["delta_ce"]) > 0.1 else "#f59e0b")
             for s in tr.get("zero_shot_layer_sensitivity", [])
@@ -1133,7 +1134,7 @@ def build_report(args: argparse.Namespace) -> dict[str, object]:
 <body>
   <h1>Inkling-2 Async Attention (arXiv:2612.13771) — Training & Inference Report</h1>
   <div class="meta">
-    <b>Hardware:</b> NVIDIA B300 (dense BF16 peak <code>2.25e15</code> FLOP/s/GPU; NVML <code>{html.escape(str(leaderboard['hardware'].get('nvml_name')))}</code>)<br/>
+    <b>Hardware:</b> GPU (dense BF16 reference peak; NVML <code>{html.escape(str(leaderboard['hardware'].get('nvml_name')))}</code>)<br/>
     <b>Parameter Accounting:</b> <code>param_delta = 0</code>, <code>ffn_param_delta = 0</code>, <code>compensation_parameters = 0</code>
   </div>
   <div class="grid">
@@ -1153,7 +1154,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--checkpoint-dir", default=DEFAULT_CHECKPOINT)
     parser.add_argument("--memory-fraction", type=float, default=0.0)
     parser.add_argument("--co-tenant-pause-sec", type=float, default=0.0)
-    parser.add_argument("--execution-environment", default="exclusive_b300")
+    parser.add_argument("--execution-environment", default="exclusive_gpu")
     parser.add_argument("--run-training-suite", action="store_true")
     parser.add_argument("--run-decode-suite", action="store_true")
     parser.add_argument("--run-mini-cpu-verify", action="store_true")

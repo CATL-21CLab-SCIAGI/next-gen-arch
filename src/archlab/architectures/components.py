@@ -1,4 +1,4 @@
-"""Shared modular architecture building blocks for EvergreenTree models.
+"""Shared modular architecture building blocks for modular models.
 
 Pure TileLang 0.1.15 + ATen/CUDA implementations using original paper and operator names:
   - LoomMatrixStream / LoomMatrixVisit (`arXiv:2611.30634`, seeded `2611030634`)
@@ -6,7 +6,7 @@ Pure TileLang 0.1.15 + ATen/CUDA implementations using original paper and operat
   - VisitGains / RMSTokenGate / GatedInputInjection (loop visit mixing & input injection)
   - LoopGate / Rank64Controller / CrossPassLoopLayer (Inkling-2 cross-pass loop control)
   - GlmLoopResidualGate / ManifoldHyperConnection (mHC Sinkhorn) / PooledSparseIndexer (DSA) / MultiLatentProjection (MLA)
-  - SparseMoeBlock (unified SM103 TMA-WS NVFP4/MXFP8/BF16 grouped MoE & EP8 RHT32/NVFP4 comms)
+  - SparseMoeBlock (unified block-scaled TMA-WS NVFP4/MXFP8/BF16 grouped MoE & EP8 RHT32/NVFP4 comms)
   - GQA-native Simplicial, Triadic-GDN, GDN, and KDA higher-order attention branches (zero `repeat_interleave`).
 """
 
@@ -38,6 +38,7 @@ from archlab.architectures.tilelang_ops import (
     tl_glm_loop_gate_blend,
     tl_gqa_qkv_split_rope,
     tl_l2_clip,
+    tl_l2_normalize,
     tl_rank64_gate_blend,
     tl_rms_norm,
     tl_rope_qk,
@@ -998,8 +999,9 @@ class Rank64Controller(nn.Module):
         ):
             h_in = hidden_states if hidden_states.dtype == torch.bfloat16 else hidden_states.to(torch.bfloat16)
             m_in = core_input if core_input.dtype == torch.bfloat16 else core_input.to(torch.bfloat16)
-            cat = torch.cat((self.norm_cur(h_in), self.norm_msg(m_in)), dim=-1)
-            z = self.ctrl_down(cat)
+            h_dim = h_in.shape[-1]
+            w_c, w_m = self.ctrl_down.weight[:, :h_dim], self.ctrl_down.weight[:, h_dim:]
+            z = F.linear(self.norm_cur(h_in), w_c) + F.linear(self.norm_msg(m_in), w_m)
             fg = F.linear(z, torch.cat((self.ctrl_forget.weight, self.ctrl_gain.weight), dim=0))
             out = tl_rank64_gate_blend(h_in.contiguous(), m_in.contiguous(), fg)
             return out if out.dtype == hidden_states.dtype else out.to(hidden_states.dtype)
@@ -1060,14 +1062,25 @@ class CrossPassLoopLayer(nn.Module):
             n_tok = b * s
             m3 = torch.stack((msgs[0], msgs[1], msgs[2]), dim=0).contiguous()
             nm3 = c0.norm_msg(m3.view(3 * n_tok, h)).view(3, n_tok, h)
+            w_down_m3 = torch.stack(
+                (c0.ctrl_down.weight[:, h:], c1.ctrl_down.weight[:, h:], c2.ctrl_down.weight[:, h:]), dim=0
+            )
+            z_m = torch.bmm(nm3, w_down_m3.transpose(1, 2))
             if shared_qkv_input:
                 cur3 = q_h.unsqueeze(0).expand(3, b, s, h).contiguous()
-                nc3 = c0.norm_cur(q_h.reshape(n_tok, h)).unsqueeze(0).expand(3, n_tok, h)
+                nc = c0.norm_cur(q_h.reshape(n_tok, h))
+                w_down_c_cat = torch.cat(
+                    (c0.ctrl_down.weight[:, :h], c1.ctrl_down.weight[:, :h], c2.ctrl_down.weight[:, :h]), dim=0
+                )
+                z_c = F.linear(nc, w_down_c_cat).view(n_tok, 3, -1).transpose(0, 1)
+                z3 = z_c + z_m
             else:
                 cur3 = torch.stack((q_h, k_h, v_h), dim=0).contiguous()
                 nc3 = c0.norm_cur(cur3.view(3 * n_tok, h)).view(3, n_tok, h)
-            cat3 = torch.cat((nc3, nm3), dim=-1)
-            w_down3 = torch.stack((c0.ctrl_down.weight, c1.ctrl_down.weight, c2.ctrl_down.weight), dim=0)
+                w_down_c3 = torch.stack(
+                    (c0.ctrl_down.weight[:, :h], c1.ctrl_down.weight[:, :h], c2.ctrl_down.weight[:, :h]), dim=0
+                )
+                z3 = torch.bmm(nc3, w_down_c3.transpose(1, 2)) + z_m
             w_fg3 = torch.stack(
                 (
                     torch.cat((c0.ctrl_forget.weight, c0.ctrl_gain.weight), dim=0),
@@ -1076,7 +1089,6 @@ class CrossPassLoopLayer(nn.Module):
                 ),
                 dim=0,
             )
-            z3 = torch.bmm(cat3, w_down3.transpose(1, 2))
             fg3 = torch.bmm(z3, w_fg3.transpose(1, 2)).view(3, b, s, 2 * h)
             out3 = tl_rank64_gate_blend(cur3, m3, fg3)
             return out3 if return_stacked else out3.unbind(0)
@@ -1298,7 +1310,7 @@ class MultiLatentProjection(nn.Module):
 
 
 # ---------------------------------------------------------------------------
-# Unified SM103 MoE Dispatch, EP8 Comm Packing, and Router
+# Unified block-scaled MoE Dispatch, EP8 Comm Packing, and Router
 # ---------------------------------------------------------------------------
 
 
@@ -2029,7 +2041,7 @@ def init_ep_moe_experts(model: nn.Module, std: float, seed: int) -> None:
 
 
 class SparseMoeBlock(nn.Module):
-    """Unified SM103 grouped MoE block supporting NVFP4/MXFP8/BF16, EP8, and sigmoid or softmax+aux routers."""
+    """Unified block-scaled grouped MoE block supporting NVFP4/MXFP8/BF16, EP8, and sigmoid or softmax+aux routers."""
 
     _is_grouped_moe = True
 
@@ -2317,23 +2329,36 @@ def forward_triadic_branch(
     v: torch.Tensor,
     scaling: float,
     doc_id: torch.Tensor | None = None,
+    *,
+    preprojected: tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """GQA-native Triadic-GDN reduction without `repeat_interleave`."""
     b, s, hq, _ = q.shape
     hk = k.shape[2]
     e, dtype = int(module.triadic_e), q.dtype
+    if preprojected is not None:
+        q2_raw, k2_raw, decay_raw, beta_raw = preprojected
+    else:
+        q2_raw = module.triadic_q2(hidden) if e > 1 else None
+        k2_raw = module.triadic_k2(hidden) if e > 1 else None
+        decay_raw = module.triadic_decay(hidden)
+        beta_raw = module.triadic_beta(hidden)
     if e == 1:
         k2 = torch.ones((b, s, hk, 1), device=q.device, dtype=torch.float32)
         q2 = torch.ones((b, s, hq, 1), device=q.device, dtype=torch.float32)
     else:
-        k2 = F.normalize(F.softplus(module.triadic_k2(hidden).float().view(b, s, hk, e)), dim=-1, eps=1e-6)
-        q2 = F.normalize(F.softplus(module.triadic_q2(hidden).float().view(b, s, hq, e)), dim=-1, eps=1e-6)
+        k2 = F.normalize(F.softplus(k2_raw.float().view(b, s, hk, e)), dim=-1, eps=1e-6)
+        q2 = F.normalize(F.softplus(q2_raw.float().view(b, s, hq, e)), dim=-1, eps=1e-6)
     g = -module.triadic_A_log.exp() * F.softplus(
-        module.triadic_decay(hidden).float().view(b, s, hk, e) + module.triadic_dt_bias
+        decay_raw.float().view(b, s, hk, e) + module.triadic_dt_bias
     )
-    beta = module.triadic_beta(hidden).float().sigmoid()
-    q_n = F.normalize(q.float(), dim=-1, eps=1e-6).to(dtype).contiguous()
-    k_n = F.normalize(k.float(), dim=-1, eps=1e-6).to(dtype).contiguous()
+    beta = beta_raw.float().sigmoid()
+    if q.is_cuda and dtype in (torch.bfloat16, torch.float32) and q.shape[-1] in (64, 128):
+        q_n = tl_l2_normalize(q, eps=1e-6)
+        k_n = tl_l2_normalize(k, eps=1e-6)
+    else:
+        q_n = F.normalize(q.float(), dim=-1, eps=1e-6).to(dtype).contiguous()
+        k_n = F.normalize(k.float(), dim=-1, eps=1e-6).to(dtype).contiguous()
     if q.is_cuda:
         return triadic_gdn_attention(
             q_n, k_n, v.contiguous(), k2.contiguous(), q2.contiguous(), g.contiguous(), beta.contiguous(),

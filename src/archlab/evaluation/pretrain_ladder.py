@@ -270,8 +270,9 @@ def eval_domain_val_ppl(
     sequence: int = 1024,
     windows_per_domain: int = 64,
     batch_size: int = 4,
+    data_spec: str = "qwen38-383b",
 ) -> dict[str, dict[str, float]]:
-    mix = MegatronMixWindows("qwen38-383b", "validation", sequence=sequence, seed=0)
+    mix = MegatronMixWindows(data_spec, "validation", sequence=sequence, seed=0)
     per_rank = max(1, windows_per_domain // world)
     out: dict[str, dict[str, float]] = {}
     ce_vals: list[float] = []
@@ -444,11 +445,11 @@ def _eval_docmatix_vqa(model, rows: list[dict], *, device: torch.device, rank: i
 
 
 def load_benchmark_suite(full: bool = False) -> dict[str, list]:
-    """Load deterministic subsets (or full splits with `full=True`) from verified local `/mnt/oss/` caches."""
+    """Load deterministic subsets (or full splits with `full=True`) from configured local dataset caches (`ARCHLAB_EVAL_DATA_ROOT`)."""
     suite: dict[str, list] = {}
 
     # 1. MMLU (stratified 10 per subject = 570, or all 14,042)
-    mmlu_tbl = pq.read_table("/mnt/oss/datasets/capability-eval-v1/all/test-00000-of-00001.parquet").to_pylist()
+    mmlu_tbl = pq.read_table(os.path.join(os.environ.get("ARCHLAB_EVAL_DATA_ROOT", "data/eval"), "capability-eval-v1/all/test-00000-of-00001.parquet")).to_pylist()
     if not full:
         by_subj: dict[str, list[dict]] = {}
         for row in mmlu_tbl:
@@ -464,7 +465,7 @@ def load_benchmark_suite(full: bool = False) -> dict[str, list]:
     ]
 
     # 2. ARC-Easy (test = 2,376)
-    arc_files = sorted(glob.glob("/mnt/oss/datasets/eval-cache/huggingface/datasets/allenai___ai2_arc/ARC-Easy/**/*test*.arrow", recursive=True))
+    arc_files = sorted(glob.glob(os.path.join(os.environ.get("ARCHLAB_EVAL_DATA_ROOT", "data/eval"), "eval-cache/huggingface/datasets/allenai___ai2_arc/ARC-Easy/**/*test*.arrow"), recursive=True))
     if arc_files:
         with open(arc_files[0], "rb") as f:
             arc_rows = ipc.open_stream(f).read_all().to_pylist()
@@ -478,7 +479,7 @@ def load_benchmark_suite(full: bool = False) -> dict[str, list]:
         suite["arc_easy"] = arc_items
 
     # 3. HellaSwag (validation = 10,042)
-    hs_files = sorted(glob.glob("/mnt/oss/datasets/eval-cache/huggingface/datasets/Rowan___hellaswag/**/*validation*.arrow", recursive=True))
+    hs_files = sorted(glob.glob(os.path.join(os.environ.get("ARCHLAB_EVAL_DATA_ROOT", "data/eval"), "eval-cache/huggingface/datasets/Rowan___hellaswag/**/*validation*.arrow"), recursive=True))
     if hs_files:
         with open(hs_files[0], "rb") as f:
             hs_rows = ipc.open_stream(f).read_all().to_pylist()
@@ -490,7 +491,7 @@ def load_benchmark_suite(full: bool = False) -> dict[str, list]:
         ]
 
     # 4. PIQA (validation = 1,838)
-    piqa_files = sorted(glob.glob("/mnt/oss/datasets/eval-cache/huggingface/datasets/baber___piqa/**/*validation*.arrow", recursive=True))
+    piqa_files = sorted(glob.glob(os.path.join(os.environ.get("ARCHLAB_EVAL_DATA_ROOT", "data/eval"), "eval-cache/huggingface/datasets/baber___piqa/**/*validation*.arrow"), recursive=True))
     if piqa_files:
         with open(piqa_files[0], "rb") as f:
             piqa_rows = ipc.open_stream(f).read_all().to_pylist()
@@ -502,7 +503,7 @@ def load_benchmark_suite(full: bool = False) -> dict[str, list]:
         ]
 
     # 5. WinoGrande (validation = 1,267)
-    wg_files = sorted(glob.glob("/mnt/oss/datasets/eval-cache/huggingface/datasets/allenai___winogrande/**/*validation*.arrow", recursive=True))
+    wg_files = sorted(glob.glob(os.path.join(os.environ.get("ARCHLAB_EVAL_DATA_ROOT", "data/eval"), "eval-cache/huggingface/datasets/allenai___winogrande/**/*validation*.arrow"), recursive=True))
     if wg_files:
         with open(wg_files[0], "rb") as f:
             wg_rows = ipc.open_stream(f).read_all().to_pylist()
@@ -518,7 +519,7 @@ def load_benchmark_suite(full: bool = False) -> dict[str, list]:
         suite["winogrande"] = wg_items
 
     # 6. MMLU-Pro (test = 12,032, 10 choices)
-    mp_path = Path("/mnt/oss/eval_data/hf_datasets/mmlu_pro/default")
+    mp_path = Path(os.environ.get("ARCHLAB_HF_EVAL_DIR", "data/hf_eval")) / "mmlu_pro/default"
     if mp_path.is_dir():
         from datasets import load_from_disk
 
@@ -539,7 +540,7 @@ def load_benchmark_suite(full: bool = False) -> dict[str, list]:
         ]
 
     # 7. C-Eval validation (Chinese/STEM bilingual signal for Qwen3.8 tokenizer)
-    ce_root = Path("/mnt/oss/eval_data/hf_datasets/c_eval")
+    ce_root = Path(os.environ.get("ARCHLAB_HF_EVAL_DIR", "data/hf_eval")) / "c_eval"
     if ce_root.is_dir():
         from datasets import load_from_disk
 
@@ -559,7 +560,7 @@ def load_benchmark_suite(full: bool = False) -> dict[str, list]:
             suite["c_eval"] = ce_items
 
     # 8. GSM8K
-    gsm_rows = pq.read_table("/mnt/oss/datasets/capability-eval-v1/main/test-00000-of-00001.parquet").to_pylist()
+    gsm_rows = pq.read_table(os.path.join(os.environ.get("ARCHLAB_EVAL_DATA_ROOT", "data/eval"), "capability-eval-v1/main/test-00000-of-00001.parquet")).to_pylist()
     if not full:
         gsm_rows = gsm_rows[:200]
     suite["gsm8k"] = [(r["question"], r["answer"].split("####")[-1].strip()) for r in gsm_rows]
@@ -573,11 +574,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--arch", choices=["inkling2", "inkling2_mm"], default="inkling2_mm")
     p.add_argument("--preset", default="mm-r2-q38")
     p.add_argument("--vision-preset", default="vit-base-12l")
+    p.add_argument("--variant", default="normal")
+    p.add_argument("--attn-scope", default="global")
+    p.add_argument("--feature-dim", type=int, default=4)
+    p.add_argument("--data", default="qwen38-383b")
     p.add_argument("--precision", choices=["bf16", "mxfp8", "nvfp4-4bit"], default="bf16")
     p.add_argument("--quantize-trunk", choices=["all", "moe_only", "paper_hybrid"], default="paper_hybrid")
     p.add_argument("--fp4-tail-layers", type=int, default=3)
-    p.add_argument("--tokenizer", default="/mnt/oss/models/Qwen3.8-27B")
-    p.add_argument("--mm-data", default="/mnt/oss/evergreen/arch/datasets/inkling2-mm-q38-v1")
+    p.add_argument("--tokenizer", default=os.environ.get("ARCHLAB_TOKENIZER_PATH", ""))
+    p.add_argument("--mm-data", default=os.environ.get("ARCHLAB_MM_DATA_DIR", ""))
     p.add_argument("--output", required=True)
     p.add_argument("--step", type=int, default=0)
     p.add_argument("--tokens-seen", type=int, default=0)
@@ -601,9 +606,24 @@ def main(argv: list[str] | None = None) -> dict[str, object]:
 
         tokenizer = AutoTokenizer.from_pretrained(args.tokenizer, local_files_only=True)
         if args.arch == "inkling2_mm":
-            model = load_inkling2_mm(args.preset, vision_preset=args.vision_preset, device=device, seed=args.seed)
+            model = load_inkling2_mm(
+                args.preset,
+                vision_preset=args.vision_preset,
+                device=device,
+                seed=args.seed,
+                attn_variant=args.variant,
+                attn_scope=args.attn_scope,
+                triadic_feature_dim=args.feature_dim,
+            )
         else:
-            model = load_inkling2(args.preset, device=device, seed=args.seed)
+            model = load_inkling2(
+                args.preset,
+                device=device,
+                seed=args.seed,
+                attn_variant=args.variant,
+                attn_scope=args.attn_scope,
+                triadic_feature_dim=args.feature_dim,
+            )
 
         step_num = int(args.step)
         if args.ckpt and not args.init_random:
@@ -645,6 +665,7 @@ def main(argv: list[str] | None = None) -> dict[str, object]:
                     world=world,
                     sequence=args.val_seq,
                     windows_per_domain=args.val_windows,
+                    data_spec=args.data,
                 )
 
             # Multimodal held-out suite

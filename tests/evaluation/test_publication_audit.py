@@ -5,12 +5,22 @@ import pytest
 from archlab.evaluation.publication_audit import audit_tree, inspect_blob
 
 
-def test_publication_boundary_rejects_staging_and_credentials_without_echoing_them():
+def test_publication_boundary_rejects_staging_docs_configs_and_credentials():
     assert "workspace_artifact" in inspect_blob("results/run/state.json", "100644", b"{}")
-    assert "data_or_secret_file" in inspect_blob("docs/weights.pt", "100644", b"weights")
-    assert "non_regular_file" in inspect_blob("docs/link", "120000", b"../../private")
+    assert "workspace_artifact" in inspect_blob("docs/guide.md", "100644", b"# hi")
+    assert "workspace_artifact" in inspect_blob("recipes/run.yaml", "100644", b"a: 1")
+    assert "disallowed_doc" in inspect_blob("src/notes.md", "100644", b"# notes")
+    assert "disallowed_config" in inspect_blob("src/cfg.yaml", "100644", b"a: 1")
+    assert inspect_blob("README.md", "100644", b"# repo\n") == []
+    assert inspect_blob(".github/workflows/ci.yml", "100644", b"name: CI\n") == []
+    assert "data_or_secret_file" in inspect_blob("src/weights.pt", "100644", b"weights")
+    assert "data_or_secret_file" in inspect_blob("src/metrics.csv", "100644", b"a,b\n1,2\n")
+    assert "non_regular_file" in inspect_blob("src/link", "120000", b"../../private")
     token = b"ghp_" + b"A" * 36
     assert inspect_blob("src/config.py", "100644", token) == ["github_token"]
+    assert "internal_path" in inspect_blob("src/config.py", "100644", (b"/" + b"mnt/" + b"oss/x"))
+    assert "infra_identifier" in inspect_blob("src/config.py", "100644", (b"dlc-" + b"fcq-a"))
+    assert "hardware_spec" in inspect_blob("src/config.py", "100644", (b"B" + b"300"))
     assert inspect_blob("src/code.py", "100644", b"import os\ntoken = os.environ['TOKEN']\n") == []
 
 

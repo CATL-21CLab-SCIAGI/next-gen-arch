@@ -283,7 +283,7 @@ def test_native_forward_backward():
     from archlab.training.limite import LimiteForCausalLM, export_model
     from tests.integration.test_agentic_training import _tiny_policy
 
-    snapshot = Path(os.getenv("ARCHLAB_LIMITE_PUBLISHER", "/mnt/oss/models/limite-1b-base-cc612bafcd4a"))
+    snapshot = Path(os.getenv("ARCHLAB_LIMITE_PUBLISHER", ""))
     deployment = _deployment_config()
     source = (deployment.actor_rollout_ref.model.path if deployment is not None
               else os.getenv("ARCHLAB_LIMITE_EXPORT"))
@@ -465,7 +465,7 @@ def test_package_engine_optimizer_scheduler_checkpoint_restart():
     from archlab.training.limite import export_model
     from tests.integration.test_agentic_training import _tiny_policy
 
-    snapshot = Path(os.getenv("ARCHLAB_LIMITE_PUBLISHER", "/mnt/oss/models/limite-1b-base-cc612bafcd4a"))
+    snapshot = Path(os.getenv("ARCHLAB_LIMITE_PUBLISHER", ""))
     deployment = _deployment_config()
     source = (deployment.actor_rollout_ref.model.path if deployment is not None
               else os.getenv("ARCHLAB_LIMITE_EXPORT"))

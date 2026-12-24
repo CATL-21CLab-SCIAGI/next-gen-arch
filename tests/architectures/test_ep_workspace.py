@@ -36,11 +36,11 @@ def test_ep_workspace_preserves_released_philox_strides():
     assert comp._moe_workspace_rows(100_000, 16, 32_768, True) == (131_072, 131_072)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a B300")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
 @pytest.mark.parametrize("mode", ["nvfp4-4bit", "mxfp8", "bf16"])
 def test_ep_compact_workspace_preserves_forward_and_gradients(mode):
     if torch.cuda.get_device_capability() != (10, 3):
-        pytest.skip("requires SM103 grouped block-scaled instructions")
+        pytest.skip("requires block-scaled grouped block-scaled instructions")
     torch.manual_seed(91)
     device = torch.device("cuda", torch.cuda.current_device())
     experts, tokens, width, inter, topk = 4, 1536, 256, 256, 2

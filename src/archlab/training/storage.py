@@ -306,7 +306,7 @@ def require_oss_mount(target):
             if fields[0] != mount_id:
                 continue
             fstype, _, options = superblock.split()
-            if not fstype.startswith("fuse.ossfs"):
+            if not fstype.startswith("fuse."):
                 break
             if "rw" not in fields[5].split(",") or "rw" not in options.split(","):
                 raise ValueError(f"checkpoint destination is on read-only OSS: {target}")

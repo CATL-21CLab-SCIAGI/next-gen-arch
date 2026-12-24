@@ -9,7 +9,7 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
-from archlab.architectures.qwen38_mixers import B300_BF16_PEAK_FLOPS
+from archlab.architectures.qwen38_mixers import DEFAULT_BF16_PEAK_FLOPS
 from archlab.artifacts import atomic_write_json
 from archlab.evaluation.limite_math import paired_cluster_bootstrap, summarize_aime
 from archlab.evaluation.transplant_report import _svg_bar_chart, _svg_line_chart
@@ -184,9 +184,9 @@ def build_campaign_leaderboard(
     return {
         "campaign": (recipe or {}).get("name") or campaign_dir.name,
         "hardware": {
-            "gpu_model": "NVIDIA B300 (mislabeled L20D by NVML)",
+            "gpu_model": "GPU",
             "gpus_per_node": 8,
-            "bf16_dense_peak_flops_per_gpu": B300_BF16_PEAK_FLOPS,
+            "bf16_dense_peak_flops_per_gpu": DEFAULT_BF16_PEAK_FLOPS,
         },
         "qualification": qualify_payload or {},
         "arms": public_arms,
@@ -356,8 +356,8 @@ def _render_html_report(payload: dict[str, Any]) -> str:
         if len(nvfp4_pts) >= 2:
             sweep_series.append(("nvfp4_per_token", "#16a34a", nvfp4_pts))
     sweep_svg = _svg_multi_line(
-        "vLLM 8x B300 (DP=4 x TP=2, EP=2) Rollout Throughput vs Response Length (Qwen3.8-Flash-Next)",
-        "4-bit W4A4 NVFP4 online MoE vs BF16 across target generation lengths on 8x B300.",
+        "vLLM multi-GPU (DP=4 x TP=2, EP=2) Rollout Throughput vs Response Length (Qwen3.8-Flash-Next)",
+        "4-bit W4A4 NVFP4 online MoE vs BF16 across target generation lengths on multi-GPU.",
         sweep_series,
         y_label="tok/s",
     )
@@ -392,7 +392,7 @@ def _render_html_report(payload: dict[str, Any]) -> str:
 
     rollout_svg = _svg_bar_chart(
         "Mean Rollout Generation Throughput (tokens/s)",
-        "vLLM 8x B300 (DP=4 x TP=2, EP=2) rollout throughput across full GRPO batches.",
+        "vLLM multi-GPU (DP=4 x TP=2, EP=2) rollout throughput across full GRPO batches.",
         rollout_bars,
         unit=" tok/s",
     )
@@ -540,7 +540,7 @@ def _render_html_report(payload: dict[str, Any]) -> str:
     <div class="card"><div class="card-lbl">Peak NVFP4 Rollout Speedup</div><div class="card-val"><b>{_fmt_num(best_speed if best_speed > 0 else None, '.2f', 1.0, 'x')}</b></div><div class="card-sub">nvfp4_per_token vs bf16</div></div>
     <div class="card"><div class="card-lbl">Best AIME24-26 Pass@1</div><div class="card-val"><b>{_fmt_num((best_aime or {}).get('aime_final', {}).get('pass_at_1') if best_aime else None, '.1f', 100.0, '%')}</b></div><div class="card-sub">{html.escape((best_aime or {}).get('arm_name', '-'))}</div></div>
     <div class="card"><div class="card-lbl">Best Heldout-128 Pass@1</div><div class="card-val"><b>{_fmt_num((best_held or {}).get('heldout_final', {}).get('pass_at_1') if best_held else None, '.1f', 100.0, '%')}</b></div><div class="card-sub">{html.escape((best_held or {}).get('arm_name', '-'))}</div></div>
-    <div class="card"><div class="card-lbl">Best Learner B300 MFU</div><div class="card-val"><b>{_fmt_num((best_mfu or {}).get('learner_mfu') if best_mfu else None, '.2f', 100.0, '%')}</b></div><div class="card-sub">{html.escape((best_mfu or {}).get('arm_name', '-'))}</div></div>
+    <div class="card"><div class="card-lbl">Best Learner MFU</div><div class="card-val"><b>{_fmt_num((best_mfu or {}).get('learner_mfu') if best_mfu else None, '.2f', 100.0, '%')}</b></div><div class="card-sub">{html.escape((best_mfu or {}).get('arm_name', '-'))}</div></div>
   </div>
 
   <div class="panel"><h2>1. 4-Bit NVFP4 Rollout Qualification (1k–4k Length Sweep)</h2>
@@ -548,7 +548,7 @@ def _render_html_report(payload: dict[str, Any]) -> str:
     {"<table><thead><tr><th class='num'>Max Tokens</th><th class='num'>BF16 Mean Tok</th><th class='num'>NVFP4 Mean Tok</th><th class='num'>BF16 tok/s</th><th class='num'>NVFP4 tok/s</th><th class='num'>Speedup</th><th class='num'>k3 KL</th><th class='num'>TIS Clipped</th></tr></thead><tbody>" + "".join(qual_rows) + "</tbody></table>" if qual_rows else "<p class='meta'>No qualification sweep recorded.</p>"}
   </div>
 
-  <div class="panel"><h2>2. Throughput, Step Wall-Time &amp; B300 MFU</h2>
+  <div class="panel"><h2>2. Throughput, Step Wall-Time &amp; MFU</h2>
     {rollout_svg}
     <table><thead><tr><th>Arm</th><th>Variant</th><th>Rollout Prec</th><th class="num">Tile</th><th class="num">Param Delta</th><th class="num">Rollout tok/s</th><th class="num">Rollout</th><th class="num">Logprobs</th><th class="num">Update</th><th class="num">Sync</th><th class="num">Step Total</th><th class="num">Learner MFU</th><th class="num">Mean k3 KL</th><th class="num">Peak VRAM/GPU</th></tr></thead><tbody>{"".join(arm_rows)}</tbody></table>
   </div>

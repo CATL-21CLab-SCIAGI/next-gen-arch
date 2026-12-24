@@ -52,12 +52,12 @@ from torch import nn  # noqa: E402
 from torch.nn import functional as F  # noqa: E402
 
 from archlab.architectures.qwen38_mixers import (  # noqa: E402
-    B300_BF16_PEAK_FLOPS,
+    DEFAULT_BF16_PEAK_FLOPS,
     Qwen38MixerConfig,
     SimplicialShortBranch,
     TriadicGDNBranch,
     attach_qwen38_branches,
-    compute_b300_mfu,
+    compute_mfu,
     grouped_swiglu_experts,
     qwen38_param_breakdown,
     qwen38_useful_flops_per_token,
@@ -2474,7 +2474,7 @@ def run_arm(recipe_path: Path, arm_name: str, output_dir: Path) -> dict[str, Any
 
             gen_tok = sum(len(g["token_ids"]) for g in gens)
             mean_seq = sum(len(g["prompt_ids"]) + len(g["token_ids"]) for g in gens) / len(gens)
-            learner_mfu = compute_b300_mfu(
+            learner_mfu = compute_mfu(
                 total_train_tokens,
                 update_sec,
                 mixer_cfg,
@@ -2549,7 +2549,7 @@ def run_arm(recipe_path: Path, arm_name: str, output_dir: Path) -> dict[str, Any
             "ffn_param_delta": int(p_info["ffn_param_delta"]),
             "active_params_per_token": float(f_info["active_params_per_token"]),
             "train_fwd_bwd_flops_per_token": float(f_info["train_fwd_bwd_flops_per_token"]),
-            "b300_peak_flops_per_gpu": B300_BF16_PEAK_FLOPS,
+            "peak_bf16_flops_per_gpu": DEFAULT_BF16_PEAK_FLOPS,
             "timed_scope": "learner forward+backward+grad_norm micro-batch update loop (excludes rollout, ref-logprobs, sync)",
             "rollout_tokens_per_sec": sum(r["rollout_tok_per_sec"] for r in metrics_rows) / len(metrics_rows),
             "rollout_step_sec": sum(r["rollout_sec"] for r in metrics_rows) / len(metrics_rows),

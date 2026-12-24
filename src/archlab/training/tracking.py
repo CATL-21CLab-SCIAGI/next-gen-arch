@@ -175,7 +175,7 @@ def run_params(spec, contract):
     return {
         "variant": spec["variant"],
         "phase": spec["phase"],
-        "gpu_type": "NVIDIA B300",
+        "gpu_type": "GPU",
         "gpus": contract["world_size"],
         "parameters": contract.get("full_text_parameters", runtime.get("parameters")),
         "hidden_size": text.get("hidden_size", 5120),

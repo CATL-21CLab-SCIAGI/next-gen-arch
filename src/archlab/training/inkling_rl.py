@@ -527,7 +527,7 @@ class VisualTrainer(Trainer):
     checkpoint_scratch: Path | None = None
 
     def _save(self, output_dir=None, state_dict=None):
-        # Safetensors' native serializer uses operations OSSFS2 does not implement.
+        # Safetensors' native serializer uses operations some FUSE filesystems do not implement.
         # Trainer writes its ordinary model bundle locally, then we publish those bytes.
         with tempfile.TemporaryDirectory(
             prefix="inkling-model-", dir=self.checkpoint_scratch
@@ -850,7 +850,7 @@ def main(argv=None):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--resume", type=Path)
     parser.add_argument("--stop-after", type=int)
-    parser.add_argument("--storage-layout", type=Path, default=Path(".runtime/storage-layout.json"))
+    parser.add_argument("--storage-layout", type=Path, default=Path(os.environ.get("ARCHLAB_STORAGE_LAYOUT", "")))
     args = parser.parse_args(argv)
     cfg = yaml.safe_load(args.recipe.read_text())
     if (

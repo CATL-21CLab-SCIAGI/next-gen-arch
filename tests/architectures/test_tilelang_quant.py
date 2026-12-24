@@ -1,4 +1,4 @@
-"""CPU and B300 CUDA qualification tests for pure TileLang NVFP4/MXFP8 quantization and smart components."""
+"""CPU and GPU CUDA qualification tests for pure TileLang NVFP4/MXFP8 quantization and smart components."""
 
 from __future__ import annotations
 
@@ -234,8 +234,8 @@ def test_apply_limite_quantization_preserves_state_dict_keys():
     )
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for TileLang SM103 kernels")
-def test_cuda_sm103_gemms_dual_quantizers_and_transcoders():
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for TileLang block-scaled kernels")
+def test_cuda_blk_gemms_dual_quantizers_and_transcoders():
     set_quant_seed(11)
     device = torch.device("cuda")
     m, n, k = 256, 256, 512
@@ -275,7 +275,7 @@ def test_cuda_sm103_gemms_dual_quantizers_and_transcoders():
     assert _rel_l2(gemm_mxfp8(xt_tr_m, yt_m, sft_tr_m, sfyt_m), ref_t) < 0.12
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for TileLang SM103 kernels")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for TileLang block-scaled kernels")
 @pytest.mark.parametrize("mode", ["mxfp8", "nvfp4-4bit", "nvfp4-4bit-bwd"])
 @pytest.mark.parametrize("activation", ["swiglu", "softcapped_swiglu"])
 def test_cuda_quantized_linear_and_fused_mlp_modes(mode: str, activation: str):
@@ -586,7 +586,7 @@ def test_cuda_tl_rms_norm_large_d_fallback():
     assert _rel_l2(xt.grad, xr.grad) < 2e-3
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for TileLang SM103 kernels")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for TileLang block-scaled kernels")
 @pytest.mark.parametrize("variant", ["xsa_gate", "xsa_only", "gate_only"])
 def test_cuda_tl_xsa_gate_variants(variant: str):
     torch.manual_seed(73)
@@ -636,7 +636,7 @@ def test_cuda_tl_xsa_gate_variants(variant: str):
         assert _rel_l2(gate_tl.grad, gate_ref.grad) < 1e-2
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for TileLang SM103 kernels")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for TileLang block-scaled kernels")
 @pytest.mark.parametrize(
     ("alpha", "temperature", "softcap_mode"),
     [(0.5, 1.0, 0), (0.5, 2.0, 0), (0.0, 1.0, 0), (0.5, 1.0, 1)],
@@ -786,7 +786,7 @@ def test_cuda_tl_fused_distill_chunk_and_head(alpha: float, temperature: float, 
                 assert _rel_l2(kl_lg, kl_g.detach()) < 1e-4
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for TileLang SM103 kernels")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for TileLang block-scaled kernels")
 def test_cuda_quantized_linear_external_weight_grad():
     set_quant_seed(141)
     device = torch.device("cuda")
@@ -824,12 +824,12 @@ def test_cuda_quantized_linear_external_weight_grad():
         assert _rel_l2(y_ev, F.linear(x_ev, w0 * scale_q.detach())) < 0.15
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for TileLang SM103 kernels")
-def test_cuda_sm103_tilelang_gemm_equivalence():
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for TileLang block-scaled kernels")
+def test_cuda_blk_tilelang_gemm_equivalence():
     set_quant_seed(157)
     device = torch.device("cuda")
     if torch.cuda.get_device_capability(device)[0] < 10:
-        pytest.skip("SM100/SM103 Blackwell GPU required")
+        pytest.skip("block-scaled/block-scaled Blackwell GPU required")
 
     for m, n, k in [(512, 512, 1536), (512, 512, 512), (512, 384, 1536), (128, 128, 512)]:
         x = torch.randn(m, k, device=device, dtype=torch.bfloat16) * 0.5

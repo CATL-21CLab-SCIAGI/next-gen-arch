@@ -5,7 +5,7 @@ import torch
 
 from archlab.architectures.tilelang_attention import reference_simplicial
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires B300 runtime")
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU runtime")
 
 
 @pytest.mark.parametrize("simplicial", [False, True])
@@ -265,7 +265,7 @@ def test_inkling_mini_relative_projection_gradient_contract(window):
     )
 
     if torch.cuda.get_device_capability() != (10, 3):
-        pytest.skip("requires the qualified SM103 kernel")
+        pytest.skip("requires the qualified block-scaled kernel")
     torch.manual_seed(3092)
     batch, length, heads, kv_heads, width, extent = 2, 2048, 24, 8, 128, 1024
 
@@ -302,7 +302,7 @@ def test_inkling2_generalized_dense_rel_grad_parity(window, heads, kv_heads, ext
     from archlab.architectures.tilelang_attention import _ink2_attn_ref_fwd, inkling2_attention
 
     if torch.cuda.get_device_capability() != (10, 3):
-        pytest.skip("requires the qualified SM103 kernel")
+        pytest.skip("requires the qualified block-scaled kernel")
     torch.manual_seed(4211)
     batch, length, width = 2, 2048, 128
 

@@ -189,7 +189,7 @@ def _worker(rank, work):
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2 or torch.cuda.get_device_capability(0) != (10, 3),
-                    reason="requires two B300s for native sharded NVFP4")
+                    reason="requires two GPUs for native sharded NVFP4")
 def test_two_rank_checkpoint_and_optimizer_continuation(tmp_path):
     order = [*range(0, 16, 2), *range(1, 16, 2)]
     (tmp_path / "layout.json").write_text(json.dumps(_layout(order)))

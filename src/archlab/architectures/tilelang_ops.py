@@ -1393,6 +1393,57 @@ __device__ __forceinline__ void ink2_l2_clip_bwd_kernel(
     }
 }
 
+template <bool X_BF16, int D>
+__device__ __forceinline__ void ink2_l2_norm_fwd_vec(const void* x_ptr, const void* y_ptr, int total_vecs, float eps) {
+    static_assert(D == 64 || D == 128, "D must be 64 or 128");
+    constexpr int WG_SIZE = D / 4, VECS_PER_BLK = 256 / WG_SIZE;
+    int tx = static_cast<int>(threadIdx.x), vid = static_cast<int>(blockIdx.x) * VECS_PER_BLK + (tx / WG_SIZE);
+    if (vid >= total_vecs) return;
+    int d0 = (tx & (WG_SIZE - 1)) * 4;
+    size_t x_off = static_cast<size_t>(vid) * D + d0;
+    float v[4];
+    ld_v4<X_BF16>(x_ptr, x_off, v);
+    float ss = v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3];
+    #pragma unroll
+    for (int mask = WG_SIZE >> 1; mask >= 1; mask >>= 1) ss += __shfl_xor_sync(0xFFFFFFFFu, ss, mask);
+    float inv_n = 1.0f / fmaxf(sqrtf(ss), eps);
+    float out4[4] = {v[0] * inv_n, v[1] * inv_n, v[2] * inv_n, v[3] * inv_n};
+    st_v4<X_BF16>(y_ptr, x_off, out4);
+}
+
+template <bool X_BF16, int D>
+__device__ __forceinline__ void ink2_l2_norm_bwd_vec(const void* dy_ptr, const void* x_ptr, const void* dx_ptr, int total_vecs, float eps) {
+    static_assert(D == 64 || D == 128, "D must be 64 or 128");
+    constexpr int WG_SIZE = D / 4, VECS_PER_BLK = 256 / WG_SIZE;
+    int tx = static_cast<int>(threadIdx.x), vid = static_cast<int>(blockIdx.x) * VECS_PER_BLK + (tx / WG_SIZE);
+    if (vid >= total_vecs) return;
+    int d0 = (tx & (WG_SIZE - 1)) * 4;
+    size_t x_off = static_cast<size_t>(vid) * D + d0;
+    float xv[4], dyv[4];
+    ld_v4<X_BF16>(x_ptr, x_off, xv);
+    ld_v4<X_BF16>(dy_ptr, x_off, dyv);
+    float ss = xv[0] * xv[0] + xv[1] * xv[1] + xv[2] * xv[2] + xv[3] * xv[3];
+    float dot = dyv[0] * xv[0] + dyv[1] * xv[1] + dyv[2] * xv[2] + dyv[3] * xv[3];
+    #pragma unroll
+    for (int mask = WG_SIZE >> 1; mask >= 1; mask >>= 1) {
+        ss += __shfl_xor_sync(0xFFFFFFFFu, ss, mask);
+        dot += __shfl_xor_sync(0xFFFFFFFFu, dot, mask);
+    }
+    float norm = sqrtf(ss);
+    float out4[4];
+    if (norm > eps) {
+        float inv_n = 1.0f / norm;
+        float c = (dot * inv_n * inv_n) * inv_n;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) out4[k] = inv_n * dyv[k] - c * xv[k];
+    } else {
+        float inv_eps = 1.0f / eps;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) out4[k] = dyv[k] * inv_eps;
+    }
+    st_v4<X_BF16>(dx_ptr, x_off, out4);
+}
+
 template <bool BLK_BF16, bool PART_BF16>
 __device__ __forceinline__ float bar_load_s(const void* blk_ptr, const void* part_ptr, int row, int r, int d, int K_blk, int H) {
     return (r < K_blk) ? ld_s<BLK_BF16>(blk_ptr, (static_cast<size_t>(row) * K_blk + r) * H + d) : ld_s<PART_BF16>(part_ptr, static_cast<size_t>(row) * H + d);
@@ -1742,6 +1793,326 @@ __device__ __forceinline__ void ink2_block_attn_res_bwd_persistent(
     }
     float* dq_dst = reinterpret_cast<float*>(const_cast<void*>(dq_part_ptr)) + static_cast<size_t>(bx) * Q * H;
     for (int i = tx; i < Q * H; i += 256) dq_dst[i] = sdq[i];
+}
+
+template <bool BLK_BF16, bool PART_BF16, bool Q_BF16, int Q, bool OUT_BF16, int R_FIX, int ITERS>
+__device__ __forceinline__ void ink2_block_attn_res_fwd_fast(
+    const void* blk_ptr, const void* part_ptr, const void* q_ptr, const void* out_ptr,
+    int M, int H, float eps
+) {
+    static_assert(R_FIX >= 1 && R_FIX <= 8, "R_FIX must be in [1, 8]");
+    static_assert(ITERS >= 1 && ITERS <= 3, "ITERS must be in [1, 3]");
+    constexpr int K_FIX = R_FIX - 1;
+    constexpr int N_STATS = (1 + Q) * R_FIX;
+    constexpr bool CACHE_SV = (ITERS * R_FIX <= 8);
+    const int row = static_cast<int>(blockIdx.x), tx = static_cast<int>(threadIdx.x);
+    float l_ss[R_FIX], l_dot[Q][R_FIX];
+    #pragma unroll
+    for (int r = 0; r < R_FIX; ++r) {
+        l_ss[r] = 0.0f;
+        #pragma unroll
+        for (int q = 0; q < Q; ++q) l_dot[q][r] = 0.0f;
+    }
+    float sv_c[CACHE_SV ? ITERS : 1][CACHE_SV ? R_FIX : 1][4];
+    #pragma unroll
+    for (int it = 0; it < ITERS; ++it) {
+        int d = it * 1024 + tx * 4;
+        if (d < H) {
+            float qv[Q][4];
+            #pragma unroll
+            for (int q = 0; q < Q; ++q) ld_v4<Q_BF16>(q_ptr, static_cast<size_t>(q) * H + d, qv[q]);
+            #pragma unroll
+            for (int r = 0; r < R_FIX; ++r) {
+                float sv_loc[4];
+                if (r < K_FIX) {
+                    ld_v4<BLK_BF16>(blk_ptr, (static_cast<size_t>(row) * K_FIX + r) * H + d, sv_loc);
+                } else {
+                    ld_v4<PART_BF16>(part_ptr, static_cast<size_t>(row) * H + d, sv_loc);
+                }
+                if constexpr (CACHE_SV) {
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) sv_c[it][r][k] = sv_loc[k];
+                }
+                l_ss[r] += sv_loc[0] * sv_loc[0] + sv_loc[1] * sv_loc[1] + sv_loc[2] * sv_loc[2] + sv_loc[3] * sv_loc[3];
+                #pragma unroll
+                for (int q = 0; q < Q; ++q) {
+                    l_dot[q][r] += qv[q][0] * sv_loc[0] + qv[q][1] * sv_loc[1] + qv[q][2] * sv_loc[2] + qv[q][3] * sv_loc[3];
+                }
+            }
+        }
+    }
+    __shared__ float s_red[8][N_STATS];
+    __shared__ float s_stats[N_STATS];
+    __shared__ float s_weight[Q][R_FIX];
+    int lane = tx & 31, warp = tx >> 5;
+    #pragma unroll
+    for (int r = 0; r < R_FIX; ++r) {
+        float v = warp_reduce_sum(l_ss[r]);
+        if (lane == 0) s_red[warp][r] = v;
+        #pragma unroll
+        for (int q = 0; q < Q; ++q) {
+            float dv = warp_reduce_sum(l_dot[q][r]);
+            if (lane == 0) s_red[warp][R_FIX + q * R_FIX + r] = dv;
+        }
+    }
+    __syncthreads();
+    if (tx < N_STATS) {
+        float acc = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) acc += s_red[w][tx];
+        s_stats[tx] = acc;
+    }
+    __syncthreads();
+    if (tx == 0) {
+        float rinv[R_FIX], inv_h = 1.0f / static_cast<float>(H), inv_sqrt_h = rsqrtf(static_cast<float>(H));
+        #pragma unroll
+        for (int r = 0; r < R_FIX; ++r) rinv[r] = rsqrtf(s_stats[r] * inv_h + eps);
+        #pragma unroll
+        for (int q = 0; q < Q; ++q) {
+            float scores[R_FIX], mx = -1e38f;
+            #pragma unroll
+            for (int r = 0; r < R_FIX; ++r) {
+                scores[r] = s_stats[R_FIX + q * R_FIX + r] * rinv[r] * inv_sqrt_h;
+                mx = fmaxf(mx, scores[r]);
+            }
+            float denom = 0.0f;
+            #pragma unroll
+            for (int r = 0; r < R_FIX; ++r) {
+                scores[r] = expf(scores[r] - mx);
+                denom += scores[r];
+            }
+            float inv_den = 1.0f / denom;
+            #pragma unroll
+            for (int r = 0; r < R_FIX; ++r) s_weight[q][r] = scores[r] * inv_den * rinv[r];
+        }
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int it = 0; it < ITERS; ++it) {
+        int d = it * 1024 + tx * 4;
+        if (d < H) {
+            float out_q[Q][4];
+            #pragma unroll
+            for (int q = 0; q < Q; ++q) {
+                out_q[q][0] = out_q[q][1] = out_q[q][2] = out_q[q][3] = 0.0f;
+            }
+            #pragma unroll
+            for (int r = 0; r < R_FIX; ++r) {
+                float sv_loc[4];
+                if constexpr (CACHE_SV) {
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) sv_loc[k] = sv_c[it][r][k];
+                } else {
+                    if (r < K_FIX) {
+                        ld_v4<BLK_BF16>(blk_ptr, (static_cast<size_t>(row) * K_FIX + r) * H + d, sv_loc);
+                    } else {
+                        ld_v4<PART_BF16>(part_ptr, static_cast<size_t>(row) * H + d, sv_loc);
+                    }
+                }
+                #pragma unroll
+                for (int q = 0; q < Q; ++q) {
+                    float wq = s_weight[q][r];
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) out_q[q][k] += wq * sv_loc[k];
+                }
+            }
+            #pragma unroll
+            for (int q = 0; q < Q; ++q) st_v4<OUT_BF16>(out_ptr, (static_cast<size_t>(q) * M + row) * H + d, out_q[q]);
+        }
+    }
+}
+
+template <bool BLK_BF16, bool PART_BF16, bool Q_BF16, int Q, bool OUT_BF16, int R_FIX, int ITERS>
+__device__ __forceinline__ void ink2_block_attn_res_bwd_fast(
+    const void* dout_ptr, const void* blk_ptr, const void* part_ptr, const void* q_ptr,
+    const void* dblk_ptr, const void* dpart_ptr, const void* dq_part_ptr,
+    int M, int H, float eps, int grid_n
+) {
+    static_assert(R_FIX >= 1 && R_FIX <= 8, "R_FIX must be in [1, 8]");
+    static_assert(ITERS >= 1 && ITERS <= 3, "ITERS must be in [1, 3]");
+    constexpr int K_FIX = R_FIX - 1;
+    constexpr int N_STATS = (1 + 2 * Q) * R_FIX;
+    constexpr bool CACHE_SV = (ITERS * R_FIX <= 8);
+    const int bx = static_cast<int>(blockIdx.x), tx = static_cast<int>(threadIdx.x);
+    float qv_c[ITERS][Q][4];
+    float dq_reg[ITERS][Q][4];
+    #pragma unroll
+    for (int it = 0; it < ITERS; ++it) {
+        int d = it * 1024 + tx * 4;
+        #pragma unroll
+        for (int q = 0; q < Q; ++q) {
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                qv_c[it][q][k] = 0.0f;
+                dq_reg[it][q][k] = 0.0f;
+            }
+            if (d < H) ld_v4<Q_BF16>(q_ptr, static_cast<size_t>(q) * H + d, qv_c[it][q]);
+        }
+    }
+    __shared__ float s_red[8][N_STATS];
+    __shared__ float s_stats[N_STATS];
+    __shared__ float s_rinv[R_FIX];
+    __shared__ float s_p[Q][R_FIX];
+    __shared__ float s_dscore_h[Q][R_FIX];
+    __shared__ float s_w_q[Q][R_FIX];
+    __shared__ float s_dk_coeff[R_FIX];
+    int lane = tx & 31, warp = tx >> 5;
+    for (int row = bx; row < M; row += grid_n) {
+        float l_ss[R_FIX], l_dot[Q][R_FIX], l_dout_s[Q][R_FIX];
+        #pragma unroll
+        for (int r = 0; r < R_FIX; ++r) {
+            l_ss[r] = 0.0f;
+            #pragma unroll
+            for (int q = 0; q < Q; ++q) { l_dot[q][r] = 0.0f; l_dout_s[q][r] = 0.0f; }
+        }
+        float dov_c[ITERS][Q][4];
+        float sv_c[CACHE_SV ? ITERS : 1][CACHE_SV ? R_FIX : 1][4];
+        #pragma unroll
+        for (int it = 0; it < ITERS; ++it) {
+            int d = it * 1024 + tx * 4;
+            if (d < H) {
+                #pragma unroll
+                for (int q = 0; q < Q; ++q) {
+                    ld_v4<OUT_BF16>(dout_ptr, (static_cast<size_t>(q) * M + row) * H + d, dov_c[it][q]);
+                }
+                #pragma unroll
+                for (int r = 0; r < R_FIX; ++r) {
+                    float sv_loc[4];
+                    if (r < K_FIX) {
+                        ld_v4<BLK_BF16>(blk_ptr, (static_cast<size_t>(row) * K_FIX + r) * H + d, sv_loc);
+                    } else {
+                        ld_v4<PART_BF16>(part_ptr, static_cast<size_t>(row) * H + d, sv_loc);
+                    }
+                    if constexpr (CACHE_SV) {
+                        #pragma unroll
+                        for (int k = 0; k < 4; ++k) sv_c[it][r][k] = sv_loc[k];
+                    }
+                    l_ss[r] += sv_loc[0] * sv_loc[0] + sv_loc[1] * sv_loc[1] + sv_loc[2] * sv_loc[2] + sv_loc[3] * sv_loc[3];
+                    #pragma unroll
+                    for (int q = 0; q < Q; ++q) {
+                        l_dot[q][r] += qv_c[it][q][0] * sv_loc[0] + qv_c[it][q][1] * sv_loc[1] + qv_c[it][q][2] * sv_loc[2] + qv_c[it][q][3] * sv_loc[3];
+                        l_dout_s[q][r] += dov_c[it][q][0] * sv_loc[0] + dov_c[it][q][1] * sv_loc[1] + dov_c[it][q][2] * sv_loc[2] + dov_c[it][q][3] * sv_loc[3];
+                    }
+                }
+            }
+        }
+        #pragma unroll
+        for (int r = 0; r < R_FIX; ++r) {
+            float v = warp_reduce_sum(l_ss[r]);
+            if (lane == 0) s_red[warp][r] = v;
+            #pragma unroll
+            for (int q = 0; q < Q; ++q) {
+                float d1 = warp_reduce_sum(l_dot[q][r]), d2 = warp_reduce_sum(l_dout_s[q][r]);
+                if (lane == 0) {
+                    s_red[warp][R_FIX + q * R_FIX + r] = d1;
+                    s_red[warp][R_FIX + Q * R_FIX + q * R_FIX + r] = d2;
+                }
+            }
+        }
+        __syncthreads();
+        if (tx < N_STATS) {
+            float acc = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) acc += s_red[w][tx];
+            s_stats[tx] = acc;
+        }
+        __syncthreads();
+        if (tx == 0) {
+            float inv_h = 1.0f / static_cast<float>(H), inv_sqrt_h = rsqrtf(static_cast<float>(H)), rinv[R_FIX], dscore[Q][R_FIX];
+            #pragma unroll
+            for (int r = 0; r < R_FIX; ++r) {
+                rinv[r] = rsqrtf(s_stats[r] * inv_h + eps);
+                s_rinv[r] = rinv[r];
+            }
+            #pragma unroll
+            for (int q = 0; q < Q; ++q) {
+                float scores[R_FIX], mx = -1e38f;
+                #pragma unroll
+                for (int r = 0; r < R_FIX; ++r) {
+                    scores[r] = s_stats[R_FIX + q * R_FIX + r] * rinv[r] * inv_sqrt_h;
+                    mx = fmaxf(mx, scores[r]);
+                }
+                float denom = 0.0f;
+                #pragma unroll
+                for (int r = 0; r < R_FIX; ++r) {
+                    scores[r] = expf(scores[r] - mx);
+                    denom += scores[r];
+                }
+                float inv_den = 1.0f / denom, delta = 0.0f, dp[R_FIX];
+                #pragma unroll
+                for (int r = 0; r < R_FIX; ++r) {
+                    float pr = scores[r] * inv_den;
+                    s_p[q][r] = pr;
+                    dp[r] = s_stats[R_FIX + Q * R_FIX + q * R_FIX + r] * rinv[r];
+                    delta += pr * dp[r];
+                }
+                #pragma unroll
+                for (int r = 0; r < R_FIX; ++r) {
+                    float ds_qr = s_p[q][r] * (dp[r] - delta);
+                    dscore[q][r] = ds_qr;
+                    s_dscore_h[q][r] = ds_qr * inv_sqrt_h;
+                    s_w_q[q][r] = ds_qr * inv_sqrt_h * rinv[r];
+                }
+            }
+            #pragma unroll
+            for (int r = 0; r < R_FIX; ++r) {
+                float dot_dk_s = 0.0f;
+                #pragma unroll
+                for (int q = 0; q < Q; ++q) {
+                    dot_dk_s += s_p[q][r] * s_stats[R_FIX + Q * R_FIX + q * R_FIX + r] + dscore[q][r] * inv_sqrt_h * s_stats[R_FIX + q * R_FIX + r];
+                }
+                s_dk_coeff[r] = -(rinv[r] * rinv[r] * rinv[r] * inv_h) * dot_dk_s;
+            }
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int it = 0; it < ITERS; ++it) {
+            int d = it * 1024 + tx * 4;
+            if (d < H) {
+                #pragma unroll
+                for (int r = 0; r < R_FIX; ++r) {
+                    float sv_loc[4], ds_v[4], rc = s_rinv[r], kc = s_dk_coeff[r];
+                    if constexpr (CACHE_SV) {
+                        #pragma unroll
+                        for (int k = 0; k < 4; ++k) sv_loc[k] = sv_c[it][r][k];
+                    } else {
+                        if (r < K_FIX) {
+                            ld_v4<BLK_BF16>(blk_ptr, (static_cast<size_t>(row) * K_FIX + r) * H + d, sv_loc);
+                        } else {
+                            ld_v4<PART_BF16>(part_ptr, static_cast<size_t>(row) * H + d, sv_loc);
+                        }
+                    }
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        float dk = 0.0f;
+                        #pragma unroll
+                        for (int q = 0; q < Q; ++q) {
+                            dk += s_p[q][r] * dov_c[it][q][k] + s_dscore_h[q][r] * qv_c[it][q][k];
+                            dq_reg[it][q][k] += s_w_q[q][r] * sv_loc[k];
+                        }
+                        ds_v[k] = rc * dk + kc * sv_loc[k];
+                    }
+                    if (r < K_FIX) {
+                        st_v4<BLK_BF16>(dblk_ptr, (static_cast<size_t>(row) * K_FIX + r) * H + d, ds_v);
+                    } else {
+                        st_v4<PART_BF16>(dpart_ptr, static_cast<size_t>(row) * H + d, ds_v);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int it = 0; it < ITERS; ++it) {
+        int d = it * 1024 + tx * 4;
+        if (d < H) {
+            #pragma unroll
+            for (int q = 0; q < Q; ++q) {
+                float* dq_dst = reinterpret_cast<float*>(const_cast<void*>(dq_part_ptr)) + (static_cast<size_t>(bx) * Q + q) * H + d;
+                *reinterpret_cast<float4*>(dq_dst) = make_float4(dq_reg[it][q][0], dq_reg[it][q][1], dq_reg[it][q][2], dq_reg[it][q][3]);
+            }
+        }
+    }
 }
 
 // Fused cross-pass rank-64 gate blend: y = (1 - tanh(f)) * x + tanh(g) * m
@@ -3281,6 +3652,103 @@ def tl_l2_clip(x: torch.Tensor, threshold: float = 8.0) -> torch.Tensor:
     return _tl_l2_clip_op(x, float(threshold))
 
 
+@tilelang.jit(out_idx=[1], pass_configs=_FAST_MATH)
+def _tl_ink2_l2_norm_fwd_k(D: int, eps: float, x_bf16: int):
+    n_vecs = T.dynamic("N_vecs")
+    x_t = "bfloat16" if x_bf16 else "float32"
+    xb_b = "true" if x_bf16 else "false"
+    vecs_per_blk = 256 // (D // 4)
+
+    @T.prim_func
+    def main(X: T.Tensor([n_vecs, D], x_t), Y: T.Tensor([n_vecs, D], x_t)):
+        with T.Kernel(T.ceildiv(n_vecs, vecs_per_blk), threads=256):
+            T.import_source(ARCHLAB_INK2_OPS_CUDA)
+            T.call_extern("void", f"archlab_ink2::ink2_l2_norm_fwd_vec<{xb_b}, {D}>", X.data, Y.data, n_vecs, eps)
+
+    return main
+
+
+@tilelang.jit(out_idx=[2], pass_configs=_FAST_MATH)
+def _tl_ink2_l2_norm_bwd_k(D: int, eps: float, x_bf16: int):
+    n_vecs = T.dynamic("N_vecs")
+    x_t = "bfloat16" if x_bf16 else "float32"
+    xb_b = "true" if x_bf16 else "false"
+    vecs_per_blk = 256 // (D // 4)
+
+    @T.prim_func
+    def main(DY: T.Tensor([n_vecs, D], x_t), X: T.Tensor([n_vecs, D], x_t), DX: T.Tensor([n_vecs, D], x_t)):
+        with T.Kernel(T.ceildiv(n_vecs, vecs_per_blk), threads=256):
+            T.import_source(ARCHLAB_INK2_OPS_CUDA)
+            T.call_extern("void", f"archlab_ink2::ink2_l2_norm_bwd_vec<{xb_b}, {D}>", DY.data, X.data, DX.data, n_vecs, eps)
+
+    return main
+
+
+@torch.library.custom_op("archlab::ink2_l2_normalize", mutates_args=())
+def _tl_l2_normalize_op(x: torch.Tensor, eps: float) -> torch.Tensor:
+    d = int(x.shape[-1])
+    if not x.is_cuda or x.dtype not in (torch.bfloat16, torch.float32) or d not in (64, 128) or x.numel() == 0:
+        return F.normalize(x.float(), dim=-1, eps=float(eps)).to(x.dtype).contiguous()
+    xc = _contig(x).reshape(x.numel() // d, d)
+    return _tl_ink2_l2_norm_fwd_k(d, float(eps), int(x.dtype == torch.bfloat16))(xc).reshape(*x.shape)
+
+
+@_tl_l2_normalize_op.register_fake
+def _tl_l2_normalize_fake(x, eps):
+    return torch.empty_like(x, memory_format=torch.contiguous_format)
+
+
+def _tl_l2_normalize_setup(ctx, inputs, output):
+    ctx.eps = float(inputs[1])
+    ctx.save_for_backward(inputs[0])
+
+
+def _tl_l2_normalize_bwd(ctx, dy):
+    (x,) = ctx.saved_tensors
+    d = int(x.shape[-1])
+    if not x.is_cuda or x.dtype not in (torch.bfloat16, torch.float32) or d not in (64, 128) or x.numel() == 0:
+        with torch.enable_grad():
+            xr = x.detach().float().requires_grad_(True)
+            yr = F.normalize(xr, dim=-1, eps=ctx.eps)
+            (dx,) = torch.autograd.grad(yr, xr, dy.float())
+        return dx.to(x.dtype), None
+    n_vecs = x.numel() // d
+    xc = _contig(x).reshape(n_vecs, d)
+    dyc = _contig(dy if dy.dtype == x.dtype else dy.to(x.dtype)).reshape(n_vecs, d)
+    dx = _tl_ink2_l2_norm_bwd_k(d, ctx.eps, int(x.dtype == torch.bfloat16))(dyc, xc)
+    return dx.reshape(*x.shape), None
+
+
+_tl_l2_normalize_op.register_autograd(_tl_l2_normalize_bwd, setup_context=_tl_l2_normalize_setup)
+
+
+class _L2NormalizeFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, eps: float):
+        d = int(x.shape[-1])
+        ctx.eps = float(eps)
+        ctx.save_for_backward(x)
+        xc = _contig(x).reshape(x.numel() // d, d)
+        return _tl_ink2_l2_norm_fwd_k(d, float(eps), int(x.dtype == torch.bfloat16))(xc).reshape(*x.shape)
+
+    @staticmethod
+    def backward(ctx, dy: torch.Tensor):
+        (x,) = ctx.saved_tensors
+        d = int(x.shape[-1])
+        n_vecs = x.numel() // d
+        xc = _contig(x).reshape(n_vecs, d)
+        dyc = _contig(dy if dy.dtype == x.dtype else dy.to(x.dtype)).reshape(n_vecs, d)
+        dx = _tl_ink2_l2_norm_bwd_k(d, ctx.eps, int(x.dtype == torch.bfloat16))(dyc, xc)
+        return dx.reshape(*x.shape), None
+
+
+def tl_l2_normalize(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    """Head-wise FP32-accumulated L2 normalization along the last dimension (`D` in `{64, 128}`)."""
+    if (not torch.compiler.is_compiling()) and x.is_cuda and x.dtype in (torch.bfloat16, torch.float32) and int(x.shape[-1]) in (64, 128) and x.numel() > 0:
+        return _L2NormalizeFn.apply(x, float(eps))
+    return _tl_l2_normalize_op(x, float(eps))
+
+
 @torch.library.custom_op("archlab::ink2_scaled_l2_clip", mutates_args=())
 def _tl_scaled_l2_clip_op(x: torch.Tensor, scale: torch.Tensor, threshold: float) -> torch.Tensor:
     d, h = int(x.shape[-1]), int(x.shape[-2])
@@ -3384,6 +3852,44 @@ def _tl_ink2_block_attn_res_bwd_k(H: int, Q: int, grid_n: int, blk_bf16: int, pa
     return main
 
 
+@tilelang.jit(out_idx=[3], pass_configs=_FAST_MATH)
+def _tl_ink2_block_attn_res_fwd_fast_k(H: int, Q: int, R_FIX: int, blk_bf16: int, part_bf16: int, q_bf16: int, out_bf16: int = 0):
+    m, k_blk = T.dynamic("M"), T.dynamic("K_blk")
+    blk_t, part_t, q_t = ("bfloat16" if blk_bf16 else "float32"), ("bfloat16" if part_bf16 else "float32"), ("bfloat16" if q_bf16 else "float32")
+    out_t = "bfloat16" if out_bf16 else "float32"
+    bb, pb, qb, ob = ("true" if blk_bf16 else "false"), ("true" if part_bf16 else "false"), ("true" if q_bf16 else "false"), ("true" if out_bf16 else "false")
+    iters = (H + 1023) // 1024
+
+    @T.prim_func
+    def main(Blk: T.Tensor([m, k_blk, H], blk_t), Part: T.Tensor([m, H], part_t), Qmat: T.Tensor([Q, H], q_t), Out: T.Tensor([Q, m, H], out_t), eps: T.float32):
+        with T.Kernel(m, threads=256):
+            T.import_source(ARCHLAB_INK2_OPS_CUDA)
+            T.call_extern("void", f"archlab_ink2::ink2_block_attn_res_fwd_fast<{bb}, {pb}, {qb}, {Q}, {ob}, {R_FIX}, {iters}>", Blk.data, Part.data, Qmat.data, Out.data, m, H, eps)
+
+    return main
+
+
+@tilelang.jit(out_idx=[4, 5, 6], pass_configs=_FAST_MATH)
+def _tl_ink2_block_attn_res_bwd_fast_k(H: int, Q: int, R_FIX: int, grid_n: int, blk_bf16: int, part_bf16: int, q_bf16: int, out_bf16: int = 0):
+    m, k_blk = T.dynamic("M"), T.dynamic("K_blk")
+    blk_t, part_t, q_t = ("bfloat16" if blk_bf16 else "float32"), ("bfloat16" if part_bf16 else "float32"), ("bfloat16" if q_bf16 else "float32")
+    out_t = "bfloat16" if out_bf16 else "float32"
+    bb, pb, qb, ob = ("true" if blk_bf16 else "false"), ("true" if part_bf16 else "false"), ("true" if q_bf16 else "false"), ("true" if out_bf16 else "false")
+    iters = (H + 1023) // 1024
+
+    @T.prim_func
+    def main(DOut: T.Tensor([Q, m, H], out_t), Blk: T.Tensor([m, k_blk, H], blk_t), Part: T.Tensor([m, H], part_t), Qmat: T.Tensor([Q, H], q_t), DBlk: T.Tensor([m, k_blk, H], blk_t), DPart: T.Tensor([m, H], part_t), DQ_part: T.Tensor([grid_n, Q, H], T.float32), eps: T.float32):
+        with T.Kernel(grid_n, threads=256):
+            T.import_source(ARCHLAB_INK2_OPS_CUDA)
+            T.call_extern("void", f"archlab_ink2::ink2_block_attn_res_bwd_fast<{bb}, {pb}, {qb}, {Q}, {ob}, {R_FIX}, {iters}>", DOut.data, Blk.data, Part.data, Qmat.data, DBlk.data, DPart.data, DQ_part.data, m, H, eps, grid_n)
+
+    return main
+
+
+def _can_use_bar_fast(h_dim: int, k_blk: int) -> bool:
+    return k_blk <= 7 and (h_dim % 4 == 0) and h_dim <= 3072
+
+
 def _block_attn_res_ref(block_states: torch.Tensor, partial_block_states: torch.Tensor, query: torch.Tensor, eps: float) -> torch.Tensor:
     stacked = torch.cat([block_states.float(), partial_block_states.float().unsqueeze(-2)], dim=-2)
     keys = stacked * torch.rsqrt(stacked.pow(2).mean(dim=-1, keepdim=True) + float(eps))
@@ -3401,7 +3907,11 @@ def _tl_block_attn_res_op(block_states: torch.Tensor, partial_block_states: torc
     m = partial_block_states.numel() // h_dim
     q_cnt = 1 if query.ndim == 1 else int(query.shape[0])
     blk, part, qm = block_states.contiguous().reshape(m, k_blk, h_dim), partial_block_states.contiguous().reshape(m, h_dim), query.contiguous().reshape(q_cnt, h_dim)
-    out = _tl_ink2_block_attn_res_fwd_k(h_dim, q_cnt, int(blk.dtype == torch.bfloat16), int(part.dtype == torch.bfloat16), int(qm.dtype == torch.bfloat16))(blk, part, qm, float(eps))
+    b_bf, p_bf, q_bf = int(blk.dtype == torch.bfloat16), int(part.dtype == torch.bfloat16), int(qm.dtype == torch.bfloat16)
+    if _can_use_bar_fast(h_dim, k_blk):
+        out = _tl_ink2_block_attn_res_fwd_fast_k(h_dim, q_cnt, k_blk + 1, b_bf, p_bf, q_bf)(blk, part, qm, float(eps))
+    else:
+        out = _tl_ink2_block_attn_res_fwd_k(h_dim, q_cnt, b_bf, p_bf, q_bf)(blk, part, qm, float(eps))
     return out.reshape(q_cnt, *partial_block_states.shape)
 
 
@@ -3428,8 +3938,13 @@ def _tl_block_attn_res_bwd(ctx, dout):
     q_cnt = 1 if query.ndim == 1 else int(query.shape[0])
     blk, part, qm = block_states.contiguous().reshape(m, k_blk, h_dim), partial_block_states.contiguous().reshape(m, h_dim), query.contiguous().reshape(q_cnt, h_dim)
     doutc = dout.contiguous().to(torch.float32).reshape(q_cnt, m, h_dim)
-    grid_n = min(m, 2048)
-    dblk, dpart, dq_part = _tl_ink2_block_attn_res_bwd_k(h_dim, q_cnt, grid_n, int(blk.dtype == torch.bfloat16), int(part.dtype == torch.bfloat16), int(qm.dtype == torch.bfloat16))(doutc, blk, part, qm, float(ctx.eps))
+    b_bf, p_bf, q_bf = int(blk.dtype == torch.bfloat16), int(part.dtype == torch.bfloat16), int(qm.dtype == torch.bfloat16)
+    if _can_use_bar_fast(h_dim, k_blk):
+        grid_n = min(m, 512)
+        dblk, dpart, dq_part = _tl_ink2_block_attn_res_bwd_fast_k(h_dim, q_cnt, k_blk + 1, grid_n, b_bf, p_bf, q_bf)(doutc, blk, part, qm, float(ctx.eps))
+    else:
+        grid_n = min(m, 2048)
+        dblk, dpart, dq_part = _tl_ink2_block_attn_res_bwd_k(h_dim, q_cnt, grid_n, b_bf, p_bf, q_bf)(doutc, blk, part, qm, float(ctx.eps))
     return dblk.reshape(*block_states.shape), dpart.reshape(*partial_block_states.shape), dq_part.sum(0).to(query.dtype).reshape(*query.shape), None
 
 
@@ -3444,7 +3959,11 @@ def _tl_block_attn_res_bf16_op(block_states: torch.Tensor, partial_block_states:
     m = partial_block_states.numel() // h_dim
     q_cnt = 1 if query.ndim == 1 else int(query.shape[0])
     blk, part, qm = block_states.contiguous().reshape(m, k_blk, h_dim), partial_block_states.contiguous().reshape(m, h_dim), query.contiguous().reshape(q_cnt, h_dim)
-    out = _tl_ink2_block_attn_res_fwd_k(h_dim, q_cnt, int(blk.dtype == torch.bfloat16), int(part.dtype == torch.bfloat16), int(qm.dtype == torch.bfloat16), out_bf16=1)(blk, part, qm, float(eps))
+    b_bf, p_bf, q_bf = int(blk.dtype == torch.bfloat16), int(part.dtype == torch.bfloat16), int(qm.dtype == torch.bfloat16)
+    if _can_use_bar_fast(h_dim, k_blk):
+        out = _tl_ink2_block_attn_res_fwd_fast_k(h_dim, q_cnt, k_blk + 1, b_bf, p_bf, q_bf, out_bf16=1)(blk, part, qm, float(eps))
+    else:
+        out = _tl_ink2_block_attn_res_fwd_k(h_dim, q_cnt, b_bf, p_bf, q_bf, out_bf16=1)(blk, part, qm, float(eps))
     return out.reshape(q_cnt, *partial_block_states.shape)
 
 
@@ -3466,8 +3985,13 @@ def _tl_block_attn_res_bf16_bwd(ctx, dout):
     q_cnt = 1 if query.ndim == 1 else int(query.shape[0])
     blk, part, qm = block_states.contiguous().reshape(m, k_blk, h_dim), partial_block_states.contiguous().reshape(m, h_dim), query.contiguous().reshape(q_cnt, h_dim)
     doutc = dout.contiguous().to(torch.bfloat16).reshape(q_cnt, m, h_dim)
-    grid_n = min(m, 2048)
-    dblk, dpart, dq_part = _tl_ink2_block_attn_res_bwd_k(h_dim, q_cnt, grid_n, int(blk.dtype == torch.bfloat16), int(part.dtype == torch.bfloat16), int(qm.dtype == torch.bfloat16), out_bf16=1)(doutc, blk, part, qm, float(ctx.eps))
+    b_bf, p_bf, q_bf = int(blk.dtype == torch.bfloat16), int(part.dtype == torch.bfloat16), int(qm.dtype == torch.bfloat16)
+    if _can_use_bar_fast(h_dim, k_blk):
+        grid_n = min(m, 512)
+        dblk, dpart, dq_part = _tl_ink2_block_attn_res_bwd_fast_k(h_dim, q_cnt, k_blk + 1, grid_n, b_bf, p_bf, q_bf, out_bf16=1)(doutc, blk, part, qm, float(ctx.eps))
+    else:
+        grid_n = min(m, 2048)
+        dblk, dpart, dq_part = _tl_ink2_block_attn_res_bwd_k(h_dim, q_cnt, grid_n, b_bf, p_bf, q_bf, out_bf16=1)(doutc, blk, part, qm, float(ctx.eps))
     return dblk.reshape(*block_states.shape), dpart.reshape(*partial_block_states.shape), dq_part.sum(0).to(query.dtype).reshape(*query.shape), None
 
 
@@ -3490,7 +4014,10 @@ class _BlockAttnResFn(torch.autograd.Function):
         b_bf, p_bf, q_bf = int(blk.dtype == torch.bfloat16), int(part.dtype == torch.bfloat16), int(qm.dtype == torch.bfloat16)
         ctx.save_for_backward(block_states, partial_block_states, query)
         ctx.cfg = (float(eps), int(out_bf16), b_bf, p_bf, q_bf)
-        out = _tl_ink2_block_attn_res_fwd_k(h_dim, q_cnt, b_bf, p_bf, q_bf, out_bf16=int(out_bf16))(blk, part, qm, float(eps))
+        if _can_use_bar_fast(h_dim, k_blk):
+            out = _tl_ink2_block_attn_res_fwd_fast_k(h_dim, q_cnt, k_blk + 1, b_bf, p_bf, q_bf, out_bf16=int(out_bf16))(blk, part, qm, float(eps))
+        else:
+            out = _tl_ink2_block_attn_res_fwd_k(h_dim, q_cnt, b_bf, p_bf, q_bf, out_bf16=int(out_bf16))(blk, part, qm, float(eps))
         return out.reshape(q_cnt, *partial_block_states.shape)
 
     @staticmethod
@@ -3503,8 +4030,12 @@ class _BlockAttnResFn(torch.autograd.Function):
         blk, part, qm = _contig(block_states).reshape(m, k_blk, h_dim), _contig(partial_block_states).reshape(m, h_dim), _contig(query).reshape(q_cnt, h_dim)
         out_dt = torch.bfloat16 if out_bf16 else torch.float32
         doutc = _contig(dout if dout.dtype == out_dt else dout.to(out_dt)).reshape(q_cnt, m, h_dim)
-        grid_n = min(m, 2048)
-        dblk, dpart, dq_part = _tl_ink2_block_attn_res_bwd_k(h_dim, q_cnt, grid_n, b_bf, p_bf, q_bf, out_bf16=out_bf16)(doutc, blk, part, qm, eps)
+        if _can_use_bar_fast(h_dim, k_blk):
+            grid_n = min(m, 512)
+            dblk, dpart, dq_part = _tl_ink2_block_attn_res_bwd_fast_k(h_dim, q_cnt, k_blk + 1, grid_n, b_bf, p_bf, q_bf, out_bf16=out_bf16)(doutc, blk, part, qm, eps)
+        else:
+            grid_n = min(m, 2048)
+            dblk, dpart, dq_part = _tl_ink2_block_attn_res_bwd_k(h_dim, q_cnt, grid_n, b_bf, p_bf, q_bf, out_bf16=out_bf16)(doutc, blk, part, qm, eps)
         return dblk.reshape(*block_states.shape), dpart.reshape(*partial_block_states.shape), dq_part.sum(0).to(query.dtype).reshape(*query.shape), None, None
 
 
@@ -3842,6 +4373,7 @@ __all__ = [
     "tl_glm_loop_gate_blend",
     "tl_gqa_qkv_split_rope",
     "tl_l2_clip",
+    "tl_l2_normalize",
     "tl_multi_tensor_cast",
     "tl_qk_norm_rope",
     "tl_rank64_gate_blend",

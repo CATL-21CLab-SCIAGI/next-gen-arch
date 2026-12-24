@@ -136,8 +136,8 @@ def test_ladder_summary_backward_compatible_without_formal_records() -> None:
 
 
 def test_build_eval_suite_opt_in_formal_dir() -> None:
-    tok_dir = Path("/mnt/oss/models/Inkling-2-Mini")
-    ds_dir = Path("/mnt/oss/evergreen/arch/datasets/inkling-2-mini-formal-papers-rlvr-v1")
+    tok_dir = Path(os.environ.get("ARCHLAB_TOKENIZER_PATH", "__missing__"))
+    ds_dir = Path(os.environ.get("ARCHLAB_FORMAL_DIR", "__missing__"))
     if not (tok_dir.is_dir() and (ds_dir / "MANIFEST.json").is_file()):
         pytest.skip("tokenizer or Wave 3 formal-papers dataset not mounted")
     from transformers import AutoTokenizer
@@ -179,7 +179,7 @@ def test_build_eval_suite_opt_in_formal_dir() -> None:
 
 
 def test_formal_wave3_dataset_leakage_and_manifest() -> None:
-    ds_dir = Path("/mnt/oss/evergreen/arch/datasets/inkling-2-mini-formal-papers-rlvr-v1")
+    ds_dir = Path(os.environ.get("ARCHLAB_FORMAL_DIR", "__missing__"))
     manifest_p = ds_dir / "MANIFEST.json"
     if not manifest_p.is_file():
         pytest.skip("Wave 3 formal-papers dataset not yet built")
@@ -256,7 +256,7 @@ def test_hard_tier_menu_extraction_and_3panel_summary() -> None:
 
 
 def test_formal_wave3_v2_hard_dataset_leakage_and_manifest() -> None:
-    ds_dir = Path("/mnt/oss/evergreen/arch/datasets/inkling-2-mini-formal-papers-rlvr-v2")
+    ds_dir = Path(os.environ.get("ARCHLAB_FORMAL_DIR", "__missing__"))
     manifest_p = ds_dir / "MANIFEST.json"
     if not manifest_p.is_file():
         pytest.skip("Wave 3 v2 hard formal-papers dataset not yet built")

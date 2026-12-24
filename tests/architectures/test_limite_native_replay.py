@@ -1,3 +1,4 @@
+import os
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
@@ -95,7 +96,7 @@ def tiny_publisher():
     pytest.importorskip("transformers")
     from archlab.architectures.limite import upstream_classes
 
-    snapshot = Path("/mnt/oss/models/limite-1b-violetto-4cf321846e47")
+    snapshot = Path(os.environ.get("ARCHLAB_LIMITE_VIOLETTO_MODEL", "__missing__"))
     if not snapshot.exists():
         pytest.skip("verified publisher fixture unavailable")
     config_class, model_class = upstream_classes(snapshot)
@@ -243,7 +244,7 @@ def test_prelude_replay_retains_geometry_causality_and_accumulated_gradients(mon
         actual.model(input_ids=sequences[0], attention_mask=torch.tensor([[0, 1, 1, 1, 1, 1, 1]]), use_cache=False)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="B300 replay qualification")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU replay qualification")
 @pytest.mark.parametrize("window", [None, 1025])
 @pytest.mark.parametrize("backend", ["sdpa_bounded", "sdpa_native"])
 def test_cuda_replay_matches_sdpa_forward_and_backward(window, backend):

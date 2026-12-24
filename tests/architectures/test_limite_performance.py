@@ -1,4 +1,5 @@
 import json
+import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -86,7 +87,7 @@ def test_frozen_weights_omit_only_the_backbone_weight_gradient_products():
         all_coefficients - adapter_coefficients
     )
     assert full.attention_per_token == adapter.attention_per_token
-    target_seconds = 128 * 2048 * full.per_token / (16 * 2.25e15 * 0.5)
+    target_seconds = 128 * 2048 * full.per_token / (16 * 1.0e15 * 0.5)
     assert full.mfu(128 * 2048, target_seconds, 16) == pytest.approx(0.5)
     assert target_seconds == pytest.approx(0.12145864404718934)
 
@@ -117,7 +118,7 @@ def test_loaded_runtime_window_override_counts_current_mask():
 def test_actual_publisher_mask_matches_loaded_window_ledger(length, runtime_window):
     torch = pytest.importorskip("torch")
     pytest.importorskip("transformers")
-    snapshot = Path("/mnt/oss/models/limite-1b-base-cc612bafcd4a")
+    snapshot = Path(os.environ.get("ARCHLAB_LIMITE_BASE_MODEL", "__missing__"))
     if not snapshot.exists():
         pytest.skip("verified native publisher snapshot is not installed")
     from archlab.architectures.limite import upstream_classes

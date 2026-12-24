@@ -58,15 +58,15 @@ except Exception:  # pragma: no cover - optional only when verl isn't on sys.pat
     compute_policy_loss_cispo = None
     ActorConfig = None
 
-DEFAULT_SFT_DIR = Path("/mnt/oss/evergreen/arch/datasets/inkling-2-mini-math-mm-tools-sft-v2")
-DEFAULT_RLVR_DIR = Path("/mnt/oss/evergreen/arch/datasets/inkling-2-mini-math-mm-tools-rlvr-v1")
-B300_BF16_PEAK = 2.25e15
+DEFAULT_SFT_DIR = Path(os.environ.get("ARCHLAB_SFT_DIR", "data/sft"))
+DEFAULT_RLVR_DIR = Path(os.environ.get("ARCHLAB_RLVR_DIR", "data/rlvr"))
+DEFAULT_BF16_PEAK_FLOPS = float(os.environ.get("ARCHLAB_PEAK_BF16_FLOPS", "1.0e15"))
 _CISPO_STATIC_BUCKETS: tuple[tuple[int, int], ...] = ((8, 1024), (4, 2048), (2, 4096), (1, 8192))
 _KIND_COST_PRIORITY: dict[str, int] = {"long": 0, "deep": 1, "short": 2, "concise": 3}
 
 
 def _oss_safe_torch_save(obj: Any, dst_path: Path) -> None:
-    """Stage PyTorch serialization on node-local /tmp before copying to fuse.ossfs2."""
+    """Stage PyTorch serialization on node-local /tmp before copying to object-store FUSE mount."""
     dst_path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix="ink2_pt_", suffix=".pt", dir="/tmp")
     os.close(fd)
@@ -2329,8 +2329,8 @@ def run_cispo_mode(args: argparse.Namespace) -> None:
             global_padded_train_toks = float(train_stats[5].item())
             global_train_useful_flops = float(train_stats[6].item())
             global_train_padded_flops = float(train_stats[7].item())
-            peak_denom_train = max(1e-9, train_sec * float(world) * B300_BF16_PEAK)
-            peak_denom_all = max(1e-9, update_sec * float(world) * B300_BF16_PEAK)
+            peak_denom_train = max(1e-9, train_sec * float(world) * DEFAULT_BF16_PEAK_FLOPS)
+            peak_denom_all = max(1e-9, update_sec * float(world) * DEFAULT_BF16_PEAK_FLOPS)
 
             rec = {
                 "update": done_upd,
@@ -2671,13 +2671,13 @@ def run_build_onpolicy_mm_sft_mode(args: argparse.Namespace) -> None:
         oss_mounted = False
         for ln in mounts:
             parts = ln.split()
-            if len(parts) >= 3 and parts[1].startswith("/mnt/oss") and "ossfs" in parts[2]:
+            if len(parts) >= 3 and parts[2].startswith("fuse."):
                 mnt = parts[1].rstrip("/")
                 if resolved_out == mnt or resolved_out.startswith(mnt + "/"):
                     oss_mounted = True
                     break
         if not oss_mounted:
-            raise RuntimeError(f"Refusing to stage on-policy SFT dataset without actual ossfs mount for {out_dir}")
+            raise RuntimeError(f"Refusing to stage on-policy SFT dataset without active object-store FUSE mount for {out_dir}")
 
     if rank == 0:
         out_dir.mkdir(parents=True, exist_ok=True)

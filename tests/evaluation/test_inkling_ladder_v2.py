@@ -7,6 +7,7 @@ Run from the audit directory:
 from __future__ import annotations
 
 import json
+import os
 import types
 from pathlib import Path
 
@@ -32,10 +33,10 @@ from archlab.evaluation.inkling_verifiers import (
 from archlab.evaluation.inkling_workplace_env import WorkplaceEpisode, workplace_state_match
 
 AUDIT_DIR = Path(__file__).resolve().parents[1]
-TOKENIZER_DIR = Path("/mnt/oss/models/Inkling-2-Mini")
-CAMPAIGN = Path("/mnt/nas/evergreen/arch/results/inkling-2-mini-posttrain-20261216")
+TOKENIZER_DIR = Path(os.environ.get("ARCHLAB_TOKENIZER_PATH", "__missing__"))
+CAMPAIGN = Path(os.environ.get("ARCHLAB_CAMPAIGN_DIR", "__missing__"))
 WORKPLACE_PANEL_FILE = Path(
-    "/mnt/oss/evergreen/arch/datasets/inkling-2-mini-math-mm-tools-rlvr-v1/eval_panels/workplace_27tool_eval.jsonl"
+    os.environ.get("ARCHLAB_WORKPLACE_EVAL", "__missing__")
 )
 EOS = "<|content_model_end_sampling|>"
 needs_tokenizer = pytest.mark.skipif(not TOKENIZER_DIR.is_dir(), reason="official tokenizer not mounted")

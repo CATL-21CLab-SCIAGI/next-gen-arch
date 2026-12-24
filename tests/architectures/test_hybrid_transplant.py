@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 import pytest
 import torch
 from torch.nn import functional as F
@@ -36,7 +38,7 @@ def _rel_l2(actual: torch.Tensor, expected: torch.Tensor) -> float:
 
 
 def _tiny_limite_config(num_layers: int = 8) -> NativeLimiteConfig:
-    cfg = NativeLimiteConfig.from_pretrained("/mnt/oss/models/limite-1b-base-cc612bafcd4a")
+    cfg = NativeLimiteConfig.from_pretrained(os.environ.get("ARCHLAB_LIMITE_BASE_MODEL", "__missing__"))
     cfg.vocab_size = 256
     cfg.hidden_size = 256
     cfg.intermediate_size = 512
